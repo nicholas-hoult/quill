@@ -52,6 +52,8 @@ pub(super) struct AcpState {
     mode_req: Option<(u64, acp::Modes)>,
     /// 模型 / 思考强度等配置选项（#13）；在途的切换请求（id → 切换前的状态，失败时回滚）
     pub(super) config: Vec<acp::ConfigOption>,
+    /// 上下文用量（#14）：最近一次 `usage_update`
+    pub(super) usage: Option<acp::Usage>,
     config_reqs: HashMap<u64, Vec<acp::ConfigOption>>,
     events: async_channel::Sender<Event>,
 }
@@ -74,7 +76,7 @@ impl AgentPanel {
         self.acp_epoch += 1;
         let epoch = self.acp_epoch;
         handle.send(acp::initialize(1));
-        self.acp = Some(AcpState { handle, root, epoch, next_rpc: 3, init_id: 1, new_id: 0, session: None, can_load: false, loading: None, prompt_id: None, ignored: HashSet::new(), queued: None, queued_images: vec![], cur: None, tools: HashMap::new(), perms: Default::default(), terms: Terminals::default(), term_waits: HashMap::new(), modes: None, commands: vec![], mode_req: None, config: vec![], config_reqs: HashMap::new(), events: tx2 });
+        self.acp = Some(AcpState { handle, root, epoch, next_rpc: 3, init_id: 1, new_id: 0, session: None, can_load: false, loading: None, prompt_id: None, ignored: HashSet::new(), queued: None, queued_images: vec![], cur: None, tools: HashMap::new(), perms: Default::default(), terms: Terminals::default(), term_waits: HashMap::new(), modes: None, commands: vec![], mode_req: None, config: vec![], usage: None, config_reqs: HashMap::new(), events: tx2 });
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
                 if this.update(cx, |p, cx| p.on_acp(epoch, ev, cx)).is_err() { break; }
@@ -282,7 +284,7 @@ impl AgentPanel {
 
     fn acp_update(&mut self, u: Update, cx: &mut Context<Self>) {
         // 恢复会话时 Agent 会把历史重放一遍：界面上已经有了，忽略
-        if self.acp.as_ref().map(|a| a.loading.is_some()).unwrap_or(false) && !matches!(u, Update::Commands(_) | Update::Mode(_) | Update::Config(_)) { return; }
+        if self.acp.as_ref().map(|a| a.loading.is_some()).unwrap_or(false) && !matches!(u, Update::Commands(_) | Update::Mode(_) | Update::Config(_) | Update::Usage(_)) { return; }
         let chunk = matches!(u, Update::Text(_) | Update::Thought(_));
         match u {
             Update::Text(t) => {
@@ -313,6 +315,7 @@ impl AgentPanel {
                 if let Some(a) = self.acp.as_mut() { a.commands = c; }
                 self.update_mention(cx); // 用户可能已经敲了 `/`，列表刚到
             }
+            Update::Usage(u) => { if let Some(a) = self.acp.as_mut() { a.usage = Some(u); } }
             Update::Config(o) => { if let Some(a) = self.acp.as_mut() { if !o.is_empty() { a.config = o; } } }
             Update::Mode(id) => { if let Some(m) = self.acp.as_mut().and_then(|a| a.modes.as_mut()) { m.current = id; } }
             Update::Other => return,

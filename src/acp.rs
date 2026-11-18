@@ -172,6 +172,31 @@ pub fn config_label(o: &ConfigOption) -> String {
     name.trim_end_matches("(recommended)").trim().to_string()
 }
 
+/// 上下文用量（#14）：`used` 是当前上下文 token 数，`size` 是窗口大小
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Usage { pub used: u64, pub size: u64 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UsageLevel { Ok, Warn, Danger }
+
+/// 已用百分比（四舍五入，封顶 100）
+pub fn usage_percent(u: Usage) -> u32 {
+    if u.size == 0 { return 0; }
+    (((u.used as f64 / u.size as f64) * 100.0).round() as u32).min(100)
+}
+
+/// ≥70% 变黄、≥90% 变红（按精确比例，不看四舍五入后的整数）
+pub fn usage_level(u: Usage) -> UsageLevel {
+    if u.size == 0 { return UsageLevel::Ok; }
+    let r = u.used as f64 / u.size as f64;
+    if r >= 0.9 { UsageLevel::Danger } else if r >= 0.7 { UsageLevel::Warn } else { UsageLevel::Ok }
+}
+
+/// chip 上的文字：百分比；快满（≥90%）附上「/compact」提示
+pub fn usage_text(u: Usage) -> String {
+    match usage_level(u) { UsageLevel::Danger => format!("{}% · /compact", usage_percent(u)), _ => format!("{}%", usage_percent(u)) }
+}
+
 /// 配置项的小标题（菜单分段用）：已知类别用中文，其余用 Agent 给的名字
 pub fn config_title(category: &str, name: &str) -> String {
     match category { "model" => "模型", "thought_level" => "思考强度", _ => return name.to_string() }.to_string()
@@ -375,6 +400,8 @@ pub enum Update {
     Commands(Vec<Command>),
     /// Agent 推送的配置选项完整状态（模型 / 思考强度，#13）
     Config(Vec<ConfigOption>),
+    /// 上下文用量（#14）
+    Usage(Usage),
     Other,
 }
 
@@ -467,6 +494,10 @@ fn update_of(u: &Value) -> Update {
                 status: status_of(e.get("status").and_then(|x| x.as_str()).unwrap_or("pending")),
             }).collect()).unwrap_or_default()),
         Some("available_commands_update") => Update::Commands(parse_commands(u)),
+        Some("usage_update") => match (u.get("used").and_then(|x| x.as_u64()), u.get("size").and_then(|x| x.as_u64())) {
+            (Some(used), Some(size)) if size > 0 => Update::Usage(Usage { used, size }),
+            _ => Update::Other,
+        },
         Some("config_option_update") => Update::Config(parse_config_options(u)),
         Some("current_mode_update") => s(u, "currentModeId").map(Update::Mode).unwrap_or(Update::Other),
         _ => Update::Other,
@@ -905,7 +936,7 @@ mod tests {
 
     #[test]
     fn 未知变体和坏数据宽容忽略() {
-        assert_eq!(parse_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1,"size":2}}}"#), Incoming::Update(Update::Other));
+        assert_eq!(parse_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"some_future_update","used":1,"size":2}}}"#), Incoming::Update(Update::Other));
         assert_eq!(parse_line("not json"), Incoming::Ignore);
         assert_eq!(parse_line(""), Incoming::Ignore);
         assert_eq!(parse_line(r#"{"jsonrpc":"2.0"}"#), Incoming::Ignore);
@@ -1400,6 +1431,41 @@ mod tests {
         assert_eq!(f[0], ("model".to_string(), "default".to_string()));
         assert_eq!(f[4], ("effort".to_string(), "default".to_string()));
         assert_eq!(config_flat_current(&o), 1, "默认选中当前模型 opus");
+    }
+
+    // —— 上下文用量（#14）——
+    // 为什么单独测：百分比 / 缩写 / 分级错了，用户会在以为还有余量时被自动压缩打断，或被假警报吓到。
+
+    #[test]
+    fn 解析用量通知() {
+        let t = parse_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":45000,"size":200000,"cost":{"amount":0.12,"currency":"USD"}}}}"#);
+        assert_eq!(t, Incoming::Update(Update::Usage(Usage { used: 45000, size: 200000 })));
+        // 缺 size / size 为 0（除零）/ 缺 used：忽略
+        for bad in [r#"{"sessionUpdate":"usage_update","used":1}"#, r#"{"sessionUpdate":"usage_update","used":1,"size":0}"#, r#"{"sessionUpdate":"usage_update","size":9}"#] {
+            let t = parse_line(&format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{bad}}}}}"#));
+            assert_eq!(t, Incoming::Update(Update::Other), "{bad}");
+        }
+    }
+
+    #[test]
+    fn 用量百分比() {
+        let p = |used, size| usage_percent(Usage { used, size });
+        assert_eq!(p(0, 200_000), 0);
+        assert_eq!(p(45_000, 200_000), 23, "22.5 四舍五入");
+        assert_eq!(p(199_999, 200_000), 100);
+        assert_eq!(p(250_000, 200_000), 100, "超出窗口封顶 100");
+    }
+
+    #[test]
+    fn 用量分级和文字() {
+        let u = |used| Usage { used, size: 200_000 };
+        assert_eq!(usage_level(u(139_999)), UsageLevel::Ok);
+        assert_eq!(usage_level(u(140_000)), UsageLevel::Warn, "70% 起变黄");
+        assert_eq!(usage_level(u(179_999)), UsageLevel::Warn);
+        assert_eq!(usage_level(u(180_000)), UsageLevel::Danger, "90% 起变红");
+        assert_eq!(usage_text(u(45_000)), "23%");
+        assert_eq!(usage_text(u(150_000)), "75%");
+        assert_eq!(usage_text(u(190_000)), "95% · /compact");
     }
 
     #[test]

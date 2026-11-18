@@ -936,6 +936,13 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// 输入框旁的上下文用量（Claude Code 后端、收到过 `usage_update` 才有）：百分比，≥70% 黄、≥90% 红并提示 `/compact`（#14）
+    fn usage_chip(&self, t: &crate::theme::Theme) -> Option<Div> {
+        let u = self.acp.as_ref().and_then(|a| a.usage)?;
+        let col = match crate::acp::usage_level(u) { crate::acp::UsageLevel::Ok => t.faint, crate::acp::UsageLevel::Warn => t.modified, crate::acp::UsageLevel::Danger => t.del };
+        Some(div().flex_none().px(px(4.)).text_size(px(11.5)).text_color(col).child(crate::acp::usage_text(u)))
+    }
+
     /// 输入框右下角的模式 chip（Claude Code 后端、会话建好且 Agent 声明了模式时才有）：当前模式名，点击展开选择（#9）
     fn mode_chip(&self, t: &crate::theme::Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let m = self.acp.as_ref().and_then(|a| a.modes.as_ref())?;
@@ -1225,6 +1232,7 @@ impl Render for AgentPanel {
                             ))
                             .when_some(self.rules_file.clone(), |d, f| d.child(div().id("rules-tag").px(px(6.)).py(px(1.)).rounded(px(5.)).bg(t.press).text_color(t.dim).child(format!("规则 · {f}"))))
                             .child(div().flex_1())
+                            .children(self.usage_chip(&t))
                             .children(self.mode_chip(&t, cx))
                             .child(self.model_chip(&t, cx))
                             .child(if streaming {
