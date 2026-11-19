@@ -94,7 +94,9 @@ fn last_user_text(messages: &[Value]) -> String {
 pub fn mock_turn(messages: &[Value]) -> Option<Vec<ProtoEvent>> {
     // 找到触发演示的那条用户文本（工具回合里最后一条字符串型用户消息）
     if !last_user_text(messages).contains("[tool-demo]") { return None; }
-    let results: Vec<&str> = messages.iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_array()).filter_map(|a| a.first()).filter_map(|b| b["content"].as_str()).collect();
+    // 只数本轮（最后一条字符串型用户消息之后）的工具结果：同一对话里第二次触发演示要从头开始，不能被上一轮的结果带偏
+    let turn_start = messages.iter().rposition(|m| m["role"] == "user" && m["content"].is_string()).unwrap_or(0);
+    let results: Vec<&str> = messages[turn_start..].iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_array()).filter_map(|a| a.first()).filter_map(|b| b["content"].as_str()).collect();
     let call = |id: &str, name: &str, input: Value| ProtoEvent::ToolUse { id: id.into(), name: name.into(), input };
     Some(match results.len() {
         0 => vec![ProtoEvent::Text("我先看看项目里有什么。".into()), call("toolu_demo1", "list_dir", json!({ "path": "." })), ProtoEvent::Stop("tool_use".into())],
@@ -202,6 +204,27 @@ mod tests {
         assert_eq!(m[2]["role"], "user");
         assert_eq!(m[2]["content"][0]["tool_use_id"], "a");
         assert_eq!(m[3]["content"][0]["text"], "好了");
+    }
+
+    #[test]
+    fn 同一对话第二次触发演示从头开始() {
+        // 第一轮已走完（列目录 → 读 → 改 → 总结），用户又发了一次 [tool-demo]
+        let ask1 = json!({"role":"user","content":"帮我改 [tool-demo]"});
+        let a1 = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_demo1","name":"list_dir","input":{}}]});
+        let r1 = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_demo1","content":"file app.ts"}]});
+        let a2 = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_demo2","name":"read_file","input":{"path":"app.ts"}}]});
+        let r2 = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_demo2","content":"let a = 1;"}]});
+        let a3 = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_demo3","name":"edit_file","input":{}}]});
+        let r3 = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_demo3","content":"ok"}]});
+        let done = json!({"role":"assistant","content":"改动已经放进编辑器"});
+        let ask2 = json!({"role":"user","content":"再来一次 [tool-demo]"});
+        let t = mock_turn(&[ask1.clone(), a1.clone(), r1.clone(), a2.clone(), r2.clone(), a3.clone(), r3.clone(), done.clone(), ask2.clone()]).unwrap();
+        assert!(matches!(&t[1], ProtoEvent::ToolUse { name, .. } if name == "list_dir"), "第二次触发应从列目录开始，得到 {t:?}");
+        // 第二轮走到读文件之后：读到的是本轮的结果
+        let b1 = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_demo1","name":"list_dir","input":{}}]});
+        let s1 = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_demo1","content":"file app.ts"}]});
+        let t = mock_turn(&[ask1, a1, r1, a2, r2, a3, r3, done, ask2, b1, s1]).unwrap();
+        assert!(matches!(&t[1], ProtoEvent::ToolUse { name, input, .. } if name == "read_file" && input["path"] == "app.ts"));
     }
 
     #[test]
