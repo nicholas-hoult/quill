@@ -1659,7 +1659,8 @@ impl Workspace {
                     let (p1, p2, p3) = (row.path.clone(), row.path.clone(), row.path.clone());
                     let (p4, p5, p6) = (row.path.clone(), row.path.clone(), row.path.clone());
                     let is_dir = row.is_dir;
-                    div().id(("row", ix)).h(px(26.)).mx(px(6.)).pl(px(6. + row.depth as f32 * 14.)).pr(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).cursor_pointer()
+                    // 外层撑满侧栏宽度并留 6px 边距；行本身 w_full，点击区域和选中高亮才是整行（以前只有文字那么宽）
+                    div().w_full().px(px(6.)).child(div().id(("row", ix)).h(px(26.)).w_full().pl(px(6. + row.depth as f32 * 14.)).pr(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).cursor_pointer()
                         .text_color(if sel { t.text } else { t.dim }).when(sel, |d| d.bg(t.accent_soft)).when(in_hint, |d| d.bg(t.accent_soft)).hover(|s| s.bg(t.hover).text_color(t.text))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if is_dir { if !this.expanded.remove(&p1) { this.expanded.insert(p1.clone()); } this.selected = Some(p1.clone()); this.refresh(cx); }
@@ -1682,7 +1683,7 @@ impl Workspace {
                         .child(div().w(px(12.)).flex_none().when(row.is_dir, |d| d.child(icon("chevron", 10., t.faint).when(row.expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.25)))))))
                         .child(if row.is_dir { icon("folder", 14., t.dim).into_any_element() } else { file_icon(&row.name, cx).into_any_element() })
                         .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
-                        .when_some(st, |d, s| d.child(div().text_size(px(10.)).font_family(MONO_FONT).font_weight(FontWeight::BOLD).text_color(match s { 'D' => t.del, 'M' => t.modified, _ => t.add }).child(if s == '?' { "U".to_string() } else { s.to_string() })))
+                        .when_some(st, |d, s| d.child(div().text_size(px(10.)).font_family(MONO_FONT).font_weight(FontWeight::BOLD).text_color(match s { 'D' => t.del, 'M' => t.modified, _ => t.add }).child(if s == '?' { "U".to_string() } else { s.to_string() }))))
                 }).collect::<Vec<_>>()
             })).track_scroll(self.tree_scroll.clone()).flex_1().pb(px(10.)).into_any_element()
         };
