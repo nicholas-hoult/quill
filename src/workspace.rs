@@ -3,6 +3,8 @@ use crate::actions::*;
 use crate::agent::{AgentEvent, AgentPanel};
 use crate::ai::Settings;
 use crate::editor::{Editor, EditorEvent, EditorMode};
+use crate::dnd::{self, DragEntry, DragTab, DropHint};
+use crate::tabmenu::{self, CloseKind, TabInfo};
 use crate::git::{self, Change};
 use crate::palette::{CommandItem, Palette, PaletteEvent, PaletteMode};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -29,10 +31,28 @@ enum Resize { Side, Agent, Term }
 struct Tab {
     path: String,
     editor: Entity<Editor>,
+    /// 固定标签（#16）：排在最左，批量关闭不动它，标签上用图钉代替关闭按钮
+    pinned: bool,
     _sub: Subscription,
 }
 
 struct Toast { id: u64, text: String, error: bool }
+
+/// 拖动时跟着光标走的小条（对标 Zed `DraggedProjectEntryView` / `DraggedTab`）：图标 + 名字（#15）
+struct Ghost { name: String, is_dir: bool, offset: Point<Pixels> }
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        div().pl(self.offset.x + px(12.)).pt(self.offset.y + px(12.)).child(
+            div().flex().items_center().gap(px(6.)).py(px(4.)).px(px(9.)).rounded(px(8.)).bg(t.elev).border_1().border_color(t.border_strong)
+                .text_color(t.text).text_size(px(12.5)).font_family(UI_FONT)
+                .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.3), offset: point(px(0.), px(6.)), blur_radius: px(16.), spread_radius: px(0.) }])
+                .child(if self.is_dir { icon("folder", 14., t.dim).into_any_element() } else { file_icon(&self.name, cx).into_any_element() })
+                .child(self.name.clone()),
+        )
+    }
+}
 
 enum Overlay {
     None,
@@ -47,6 +67,9 @@ struct Completion { items: Vec<lsp::CompletionItem>, sel: usize, anchor: usize, 
 
 /// 文件树右键菜单
 struct ContextMenu { pos: Point<Pixels>, path: String, is_dir: bool }
+
+/// 标签页右键菜单（#16）：`ix` 是被右键的标签下标
+struct TabMenu { pos: Point<Pixels>, ix: usize }
 
 pub struct PromptView {
     focus: FocusHandle,
@@ -122,6 +145,7 @@ pub struct Workspace {
     resizing: Option<(Resize, f32, f32)>,
     overlay: Overlay,
     menu: Option<ContextMenu>,
+    tab_menu: Option<TabMenu>,
     agent: Entity<AgentPanel>,
     terminal: Option<Entity<TerminalView>>,
     term_open: bool,
@@ -141,6 +165,13 @@ pub struct Workspace {
     right_tab: usize,
     focus_right: bool,
     warned_external: HashSet<String>,
+    /// 文件移动的撤销栈（#15）
+    move_history: dnd::MoveHistory,
+    /// 拖动时的落点提示（只在 `cx.has_active_drag()` 时显示）
+    drop_hint: Option<DropHint>,
+    /// 拖动悬停在折叠文件夹上：（路径，序号），500ms 后自动展开
+    hover_expand: Option<(String, u64)>,
+    hover_seq: u64,
     stamps: HashMap<String, (std::time::SystemTime, u64)>,
     /// 字形图集预热：启动后前几帧各画一遍不可见的样例文字
     warm_frames: u8,
@@ -250,7 +281,7 @@ impl Workspace {
         let mut this = Self {
             focus: cx.focus_handle(), root: None, files: vec![], tabs: vec![], active: None, expanded: HashSet::new(), rows: vec![], tree_scroll: UniformListScrollHandle::new(),
             selected: None, side_view: SideView::Files, sidebar: settings.sidebar, agent_open: settings.agent_open, side_w: settings.side_w.clamp(180.0, 520.0), agent_w: settings.agent_w.clamp(320.0, 900.0), side_t: if settings.sidebar { 1.0 } else { 0.0 }, agent_t: if settings.agent_open { 1.0 } else { 0.0 }, resizing: None,
-            overlay: Overlay::None, menu: None, agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), stamps: HashMap::new(), warm_frames: 3,
+            overlay: Overlay::None, menu: None, tab_menu: None, agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
             inline: None, changes: vec![], branch: None, lsp_tx, lsp: HashMap::new(), lsp_ready: HashSet::new(), diags: HashMap::new(), doc_versions: HashMap::new(), change_seq: HashMap::new(), last_len: HashMap::new(), hover: None, completion: None, comp_seq: 0, symbols: vec![], symbols_key: (String::new(), u64::MAX), outline_scroll: UniformListScrollHandle::new(), settings, toasts: vec![], toast_seq: 0, recents: load_recents(), _subs: subs,
         };
         this.apply_theme(window, cx);
@@ -778,7 +809,7 @@ impl Workspace {
                 _ => {}
             });
             if let Ok(m) = std::fs::metadata(abs) { self.stamps.insert(abs.to_string(), (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len())); }
-            self.tabs.push(Tab { path: abs.to_string(), editor: editor.clone(), _sub: sub });
+            self.tabs.push(Tab { path: abs.to_string(), editor: editor.clone(), pinned: false, _sub: sub });
             // 语言服务器的启动（拉起子进程）不能占打开文件的关键路径：等首帧画完再做
             let p = abs.to_string();
             cx.spawn(async move |this, cx| {
@@ -1021,7 +1052,7 @@ impl Workspace {
             CommandItem { title: "切换侧栏", keys: "⌘B" }, CommandItem { title: "切换 AI 对话", keys: "⇧⌘A" }, CommandItem { title: "聚焦对话输入框", keys: "⌘L" },
             CommandItem { title: "在项目中搜索", keys: "⇧⌘F" }, CommandItem { title: "查看 Git 改动", keys: "" }, CommandItem { title: "就地改写（Inline Assist）", keys: "⌘K" },
             CommandItem { title: "在文件中查找", keys: "⌘F" }, CommandItem { title: "新建对话", keys: "" }, CommandItem { title: "打开设置", keys: "⌘," },
-            CommandItem { title: "切换深色 / 浅色", keys: "" }, CommandItem { title: "关闭当前标签页", keys: "⌘W" }, CommandItem { title: "应用最近的代码块", keys: "⇧⌘↵" }, CommandItem { title: "切换终端", keys: "⌘J" }, CommandItem { title: "跳转到符号", keys: "⇧⌘O" }, CommandItem { title: "跳转到行", keys: "⌃G" }, CommandItem { title: "查看符号大纲", keys: "" }, CommandItem { title: "查找并替换", keys: "⌥⌘F" }, CommandItem { title: "切换自动换行", keys: "⌥Z" }, CommandItem { title: "转到定义", keys: "F12" }, CommandItem { title: "显示悬停信息", keys: "⌘I" }, CommandItem { title: "触发补全", keys: "⌃Space" }, CommandItem { title: "查看问题", keys: "" }, CommandItem { title: "折叠全部", keys: "" }, CommandItem { title: "展开全部", keys: "" }, CommandItem { title: "折叠当前块", keys: "⌥⌘[" }, CommandItem { title: "向右拆分 / 取消拆分", keys: "⌘\\" }, CommandItem { title: "选中下一处相同内容", keys: "⌘D" }, CommandItem { title: "选中全部相同内容", keys: "⇧⌘L" }, CommandItem { title: "恢复 Agent 最近一次改动之前的状态", keys: "" }, CommandItem { title: "选择权限模式（Claude Code）", keys: "⇧Tab" }, CommandItem { title: "选择模型与思考强度（Claude Code）", keys: "⌘⌥/" },
+            CommandItem { title: "切换深色 / 浅色", keys: "" }, CommandItem { title: "关闭当前标签页", keys: "⌘W" }, CommandItem { title: "应用最近的代码块", keys: "⇧⌘↵" }, CommandItem { title: "切换终端", keys: "⌘J" }, CommandItem { title: "跳转到符号", keys: "⇧⌘O" }, CommandItem { title: "跳转到行", keys: "⌃G" }, CommandItem { title: "查看符号大纲", keys: "" }, CommandItem { title: "查找并替换", keys: "⌥⌘F" }, CommandItem { title: "切换自动换行", keys: "⌥Z" }, CommandItem { title: "转到定义", keys: "F12" }, CommandItem { title: "显示悬停信息", keys: "⌘I" }, CommandItem { title: "触发补全", keys: "⌃Space" }, CommandItem { title: "查看问题", keys: "" }, CommandItem { title: "折叠全部", keys: "" }, CommandItem { title: "展开全部", keys: "" }, CommandItem { title: "折叠当前块", keys: "⌥⌘[" }, CommandItem { title: "向右拆分 / 取消拆分", keys: "⌘\\" }, CommandItem { title: "选中下一处相同内容", keys: "⌘D" }, CommandItem { title: "选中全部相同内容", keys: "⇧⌘L" }, CommandItem { title: "恢复 Agent 最近一次改动之前的状态", keys: "" }, CommandItem { title: "选择权限模式（Claude Code）", keys: "⇧Tab" }, CommandItem { title: "选择模型与思考强度（Claude Code）", keys: "⌘⌥/" }, CommandItem { title: "撤销文件移动", keys: "⌘Z" },
         ]
     }
 
@@ -1084,6 +1115,7 @@ impl Workspace {
             31 => { self.focus_agent(window, cx); self.agent.update(cx, |a, cx| a.restore_latest(cx)); }
             32 => { self.focus_agent(window, cx); self.agent.update(cx, |a, cx| a.toggle_mode_menu(cx)); }
             33 => { self.focus_agent(window, cx); self.agent.update(cx, |a, cx| a.toggle_config_menu(cx)); }
+            34 => self.undo_file_move(window, cx),
             _ => {}
         }
     }
@@ -1203,6 +1235,364 @@ impl Workspace {
         }
     }
 
+    // ---------- 拖放（#15；对标 Zed commit 72ff4e05，细节见 dnd.rs 头注释） ----------
+
+    fn clear_drag_ui(&mut self) { self.drop_hint = None; self.hover_expand = None; }
+
+    /// 当前该显示的落点提示；拖动已结束（松手在窗口外 / 被取消）时一律不显示，避免残留
+    fn hint(&self, cx: &App) -> Option<&DropHint> { if cx.has_active_drag() { self.drop_hint.as_ref() } else { None } }
+
+    /// 拖动经过文件树：`row` 是经过的那一行（`None` = 树的空白处，落点是根目录），`src` 是被拖的文件路径（Finder 拖入时为 `None`）。
+    /// 更新落点提示；悬停在折叠的文件夹上 500ms 自动展开（Zed 同）。
+    fn tree_drag_over(&mut self, row: Option<(&str, bool)>, src: Option<&str>, inside: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        if !inside {
+            if matches!(self.drop_hint, Some(DropHint::TreeDir(_))) { self.drop_hint = None; self.hover_expand = None; cx.notify(); }
+            return;
+        }
+        let (target, is_dir) = row.map(|(p, d)| (p.to_string(), d)).unwrap_or((root, true));
+        let dest = match src { Some(s) => dnd::drop_highlight(s, &target, is_dir), None => Some(dnd::dest_dir(&target, is_dir)) };
+        let hint = dest.map(DropHint::TreeDir);
+        if self.drop_hint != hint { self.drop_hint = hint; cx.notify(); }
+        if row.is_none() { return; }
+        match row.filter(|(p, d)| *d && !self.expanded.contains(*p)).map(|(p, _)| p.to_string()) {
+            Some(path) => {
+                if self.hover_expand.as_ref().map(|h| &h.0) != Some(&path) {
+                    self.hover_seq += 1;
+                    let seq = self.hover_seq;
+                    self.hover_expand = Some((path.clone(), seq));
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(500)).await;
+                        let _ = this.update(cx, |w, cx| {
+                            if w.hover_expand == Some((path.clone(), seq)) && cx.has_active_drag() {
+                                w.hover_expand = None;
+                                w.expanded.insert(path);
+                                w.refresh(cx);
+                            }
+                        });
+                    }).detach();
+                }
+            }
+            None => self.hover_expand = None,
+        }
+    }
+
+    /// 重命名 / 移动磁盘上的 `from` → `to`，并让界面跟上：受影响的标签用新路径重新打开、展开状态和选中项改写。
+    /// 有未保存修改的受影响标签会拒绝（移走后保存就写到旧路径去了）。调用方负责 `refresh`。
+    fn apply_rename(&mut self, from: &str, to: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let affected: Vec<usize> = (0..self.tabs.len()).filter(|&i| dnd::is_under(&self.tabs[i].path, from)).collect();
+        if let Some(&i) = affected.iter().find(|&&i| self.tabs[i].editor.read(cx).is_dirty()) {
+            let name = self.tabs[i].path.rsplit('/').next().unwrap_or("").to_string();
+            return Err(format!("「{name}」有未保存的修改，先保存再移动"));
+        }
+        if let Some(parent) = Path::new(to).parent() { std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{e}"))?; }
+        std::fs::rename(from, to).map_err(|e| format!("移动失败：{e}"))?;
+        let active_path = self.active.and_then(|a| self.tabs.get(a)).map(|t| t.path.clone());
+        let reopen: Vec<String> = affected.iter().filter_map(|&i| dnd::rewrite_path(&self.tabs[i].path, from, to)).collect();
+        for &i in affected.iter().rev() { self.close_tab_now(i, window, cx); }
+        for p in &reopen { self.open_file(p, None, window, cx); }
+        if let Some(a) = active_path {
+            let a = dnd::rewrite_path(&a, from, to).unwrap_or(a);
+            if self.tabs.iter().any(|t| t.path == a) { self.open_file(&a, None, window, cx); }
+        }
+        self.expanded = dnd::rewrite_set(&self.expanded, from, to);
+        self.selected = self.selected.take().map(|s| dnd::rewrite_path(&s, from, to).unwrap_or(s));
+        Ok(())
+    }
+
+    /// 文件树里把 `src` 拖到 `target` 上松手：文件夹就放进去，文件就放进它所在的目录；失败有提示，成功可 ⌘Z 撤销。
+    fn move_entry(&mut self, src: &str, target: &str, target_is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_drag_ui();
+        cx.notify();
+        let plan = match dnd::plan_move(src, target, target_is_dir, |p| Path::new(p).exists()) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => { self.toast(e.message(), true, cx); return; }
+        };
+        if let Err(msg) = self.apply_rename(&plan.from, &plan.to, window, cx) { self.toast(msg, true, cx); return; }
+        self.expanded.insert(dnd::dest_dir(target, target_is_dir));
+        self.selected = Some(plan.to.clone());
+        let name = plan.to.rsplit('/').next().unwrap_or("").to_string();
+        self.move_history.record(plan);
+        self.refresh(cx);
+        // 焦点回到工作区：编辑器 / 输入框不在焦点上时，⌘Z 才是「撤销文件移动」
+        window.focus(&self.focus);
+        self.toast(format!("已移动「{name}」· ⌘Z 撤销"), false, cx);
+    }
+
+    fn undo_file_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inv) = self.move_history.last_inverse() else { self.toast("没有可撤销的文件移动", false, cx); return };
+        // inv.from = 现在所在的位置；inv.to = 原来的位置
+        if !Path::new(&inv.from).exists() { self.move_history.pop(); self.toast("文件已不在移动后的位置，无法撤销", true, cx); return; }
+        if Path::new(&inv.to).exists() { self.toast("原位置已有同名项，无法撤销", true, cx); return; }
+        if let Err(msg) = self.apply_rename(&inv.from, &inv.to, window, cx) { self.toast(msg.replacen("移动失败", "撤销失败", 1), true, cx); return; }
+        self.move_history.pop();
+        if let Some(parent) = Path::new(&inv.to).parent() { self.expanded.insert(parent.to_string_lossy().to_string()); }
+        self.selected = Some(inv.to.clone());
+        self.refresh(cx);
+        let name = inv.to.rsplit('/').next().unwrap_or("").to_string();
+        self.toast(format!("已撤销，「{name}」回到原位置"), false, cx);
+    }
+
+    fn pinned_count(&self) -> usize { self.tabs.iter().filter(|t| t.pinned).count() }
+
+    /// 挪动标签并修正激活 / 分屏下标（不改变激活的是谁）
+    fn reorder_tabs(&mut self, from: usize, to: usize) {
+        dnd::reorder(&mut self.tabs, from, to);
+        self.active = self.active.map(|a| dnd::remap_index(a, from, to));
+        self.left_tab = dnd::remap_index(self.left_tab, from, to);
+        self.right_tab = dnd::remap_index(self.right_tab, from, to);
+    }
+
+    // ---------- 标签页右键菜单（#16，对标 Zed pane.rs 的 deploy_tab_context_menu）----------
+
+    fn tab_infos(&self, cx: &App) -> Vec<TabInfo> {
+        self.tabs.iter().map(|t| { let e = t.editor.read(cx); TabInfo { pinned: t.pinned, dirty: e.is_dirty() || e.in_review() } }).collect()
+    }
+
+    /// 批量关闭：固定标签不动；有未保存修改的跳过并提示个数（不弹确认，免得一次弹一串）
+    fn close_many(&mut self, kind: CloseKind, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (to_close, skipped) = tabmenu::close_plan(kind, ix, &self.tab_infos(cx));
+        for &i in to_close.iter().rev() { self.close_tab_now(i, window, cx); }
+        if skipped > 0 { self.toast(format!("{skipped} 个有未保存修改的标签没有关闭"), true, cx); }
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let count = self.pinned_count();
+        let to = if tab.pinned { tabmenu::unpin_target(count) } else { tabmenu::pin_target(count) };
+        self.tabs[ix].pinned = !self.tabs[ix].pinned;
+        if ix != to { self.reorder_tabs(ix, to); }
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast(format!("已复制{what}"), false, cx);
+    }
+
+    /// 在文件树里定位：展开上级目录、切到文件视图、选中并滚到可见
+    fn reveal_in_tree(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        if tabmenu::relative_to(&root, path).is_none() { self.toast("这个文件不在当前项目里", true, cx); return; }
+        for d in tabmenu::dirs_to_expand(&root, path) { self.expanded.insert(d); }
+        self.sidebar = true;
+        self.side_view = SideView::Files;
+        self.selected = Some(path.to_string());
+        self.refresh(cx);
+        if let Some(i) = self.rows.iter().position(|r| r.path == path) { self.tree_scroll.scroll_to_item(i, ScrollStrategy::Center); }
+        cx.notify();
+    }
+
+    fn tab_menu_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.tab_menu.as_ref()?;
+        let ix = m.ix;
+        let tab = self.tabs.get(ix)?;
+        let t = cx.theme().clone();
+        let infos = self.tab_infos(cx);
+        let can = |k: CloseKind| !tabmenu::close_candidates(k, ix, &infos).is_empty();
+        let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+        let in_project = tabmenu::relative_to(&root, &tab.path).is_some();
+        let can_split = self.split || self.tabs.len() >= 2;
+        // (id, 文字, 可用)；id 为空串表示分隔线
+        let items: Vec<(&'static str, String, bool)> = vec![
+            ("close", "关闭".into(), true),
+            ("others", "关闭其他".into(), can(CloseKind::Others)),
+            ("left", "关闭左侧".into(), can(CloseKind::Left)),
+            ("right", "关闭右侧".into(), can(CloseKind::Right)),
+            ("clean", "关闭已保存的".into(), can(CloseKind::Clean)),
+            ("all", "关闭全部".into(), can(CloseKind::All)),
+            ("", String::new(), true),
+            ("copy", "复制路径".into(), true),
+            ("copy-rel", "复制相对路径".into(), in_project),
+            ("finder", "在访达中显示".into(), true),
+            ("tree", "在文件树中定位".into(), in_project),
+            ("", String::new(), true),
+            ("split", if self.split { "取消分屏".into() } else { "拆分到右侧".into() }, can_split),
+            ("pin", if tab.pinned { "取消固定".into() } else { "固定标签".into() }, true),
+        ];
+        let w = 190.;
+        let h = items.iter().map(|(id, _, _)| if id.is_empty() { 11. } else { 28. }).sum::<f32>() + 10.;
+        let vp = window.viewport_size();
+        let x = m.pos.x.min(vp.width - px(w + 8.)).max(px(4.));
+        let y = m.pos.y.min(vp.height - px(h + 8.)).max(px(4.));
+        let path = tab.path.clone();
+        Some(
+            div().absolute().inset_0().id("tabctx-scrim").occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.tab_menu = None; cx.notify(); }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| { this.tab_menu = None; cx.notify(); }))
+                .child(
+                    div().id("tabctx").absolute().left(x).top(y).w(px(w)).p(px(5.)).rounded(px(11.)).bg(t.elev).border_1().border_color(t.border_strong)
+                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.45), offset: point(px(0.), px(10.)), blur_radius: px(28.), spread_radius: px(0.) }])
+                        .children(items.into_iter().enumerate().map(|(n, (id, label, enabled))| {
+                            if id.is_empty() { return div().h(px(11.)).flex().items_center().child(div().h(px(1.)).w_full().bg(t.border)).into_any_element(); }
+                            let path = path.clone();
+                            div().id(("tabctx-item", n)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).child(label.clone())
+                                .when(enabled, |d| d.cursor_pointer().text_color(t.text).hover(|s| s.bg(t.hover)))
+                                .when(!enabled, |d| d.text_color(t.faint))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if !enabled { return; }
+                                    this.tab_menu = None;
+                                    match id {
+                                        "close" => this.close_tab(ix, window, cx),
+                                        "others" => this.close_many(CloseKind::Others, ix, window, cx),
+                                        "left" => this.close_many(CloseKind::Left, ix, window, cx),
+                                        "right" => this.close_many(CloseKind::Right, ix, window, cx),
+                                        "clean" => this.close_many(CloseKind::Clean, ix, window, cx),
+                                        "all" => this.close_many(CloseKind::All, ix, window, cx),
+                                        "copy" => this.copy_text(path.clone(), "路径", cx),
+                                        "copy-rel" => { let root = this.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default(); if let Some(r) = tabmenu::relative_to(&root, &path) { this.copy_text(r, "相对路径", cx); } }
+                                        "finder" => { let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn(); }
+                                        "tree" => this.reveal_in_tree(&path, cx),
+                                        "split" => if this.split { this.split = false; } else { this.split_with(ix, dnd::Side::Right, window, cx); },
+                                        _ => this.toggle_pin(ix, cx),
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 标签页拖动重排：把 `from` 位置的标签移到 `to`，并修正激活 / 分屏下标；拖完激活它（Zed 同）
+    fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_drag_ui();
+        if from >= self.tabs.len() || to >= self.tabs.len() { cx.notify(); return; }
+        // 固定标签只能在固定区里换位置，未固定的不能越过固定区（#16）
+        let to = tabmenu::clamp_to_group(from, to, self.pinned_count());
+        if from == to { cx.notify(); return; }
+        self.reorder_tabs(from, to);
+        let path = self.tabs[to].path.clone();
+        self.open_file(&path, None, window, cx);
+        cx.notify();
+    }
+
+    /// 标签拖到编辑区边缘松手：把它放到那一侧的窗格，另一侧放另一个标签（优先最近用的）
+    fn split_with(&mut self, ix: usize, side: dnd::Side, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(other) = self.active.filter(|&a| a != ix).or_else(|| (0..self.tabs.len()).rev().find(|&i| i != ix)) else { return };
+        self.split = true;
+        match side { dnd::Side::Left => { self.left_tab = ix; self.right_tab = other; } dnd::Side::Right => { self.left_tab = other; self.right_tab = ix; } }
+        self.focus_right = side == dnd::Side::Right;
+        self.active = Some(ix);
+        let rel = self.rel(&self.tabs[ix].path);
+        self.set_agent_file(Some(rel), cx);
+        let ed = self.tabs[ix].editor.clone();
+        window.focus(&ed.read(cx).focus);
+        cx.notify();
+    }
+
+    fn drop_tab_in_editor(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let hint = self.drop_hint.take();
+        self.hover_expand = None;
+        if ix >= self.tabs.len() { cx.notify(); return; }
+        match hint {
+            Some(DropHint::Split(side)) if !self.split && self.tabs.len() >= 2 => self.split_with(ix, side, window, cx),
+            _ => { let p = self.tabs[ix].path.clone(); self.open_file(&p, None, window, cx); cx.notify(); }
+        }
+    }
+
+    /// 标签拖动经过编辑区：靠近左 / 右边缘时提示「松手分屏」
+    fn editor_drag_over(&mut self, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let mine = matches!(self.drop_hint, Some(DropHint::Split(_)));
+        if !bounds.contains(&pos) { if mine { self.drop_hint = None; cx.notify(); } return; }
+        let hint = if !self.split && self.tabs.len() >= 2 {
+            dnd::split_zone(f32::from(pos.x - bounds.left()), f32::from(pos.y - bounds.top()), f32::from(bounds.size.width), f32::from(bounds.size.height), 0.2).map(DropHint::Split)
+        } else { None };
+        if self.drop_hint != hint { self.drop_hint = hint; cx.notify(); }
+    }
+
+    /// 拖入 / 拖动的文件经过中间区域：提示「松手打开」
+    fn center_drag_over(&mut self, show: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let mine = matches!(self.drop_hint, Some(DropHint::OpenFiles));
+        let want = show && bounds.contains(&pos);
+        if want && !mine { self.drop_hint = Some(DropHint::OpenFiles); cx.notify(); }
+        else if !want && mine { self.drop_hint = None; cx.notify(); }
+    }
+
+    fn open_dragged_entry(&mut self, d: &DragEntry, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_drag_ui();
+        if !d.is_dir { self.open_file(&d.path, None, window, cx); }
+        cx.notify();
+    }
+
+    /// Finder 拖入窗口（编辑区 / 标签栏 / 欢迎页）：文件在标签页里打开；没有项目时拖入单个文件夹就当项目打开
+    fn open_external(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_drag_ui();
+        cx.notify();
+        let plan = dnd::external_plan(&paths);
+        if plan.files.is_empty() && plan.dirs.is_empty() { self.toast("拖入的项目不存在", true, cx); return; }
+        if self.root.is_none() {
+            if plan.files.is_empty() && plan.dirs.len() == 1 { self.open_root(plan.dirs[0].clone(), window, cx); }
+            else { self.toast("先用 ⌘O 打开一个文件夹，再拖文件进来", true, cx); }
+            return;
+        }
+        const MAX: usize = 20;
+        for f in plan.files.iter().take(MAX) { self.open_file(&f.to_string_lossy(), None, window, cx); }
+        if plan.files.len() > MAX { self.toast(format!("一次最多打开 {MAX} 个文件，已打开前 {MAX} 个"), true, cx); }
+        else if !plan.dirs.is_empty() { self.toast("文件夹没有打开：一次只能打开一个项目（⌘O 切换），或拖到左侧文件树里复制进来", true, cx); }
+    }
+
+    /// Finder 拖到文件树：复制进目标目录（Zed 同）；同名的跳过并提示，只复制了一个文件就顺手打开
+    fn drop_external_on_tree(&mut self, paths: Vec<PathBuf>, target: &str, target_is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_drag_ui();
+        cx.notify();
+        let plan = dnd::external_plan(&paths);
+        if plan.files.is_empty() && plan.dirs.is_empty() { self.toast("拖入的项目不存在", true, cx); return; }
+        let dir = dnd::dest_dir(target, target_is_dir);
+        let (mut copied, mut skipped, mut failed): (Vec<PathBuf>, Vec<String>, Vec<String>) = (vec![], vec![], vec![]);
+        for p in plan.files.iter().chain(plan.dirs.iter()) {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            match dnd::copy_into(p, Path::new(&dir)) {
+                Ok(n) => copied.push(n),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => skipped.push(name),
+                Err(e) => failed.push(format!("{name}：{e}")),
+            }
+        }
+        self.expanded.insert(dir.clone());
+        self.refresh(cx);
+        if copied.len() == 1 && copied[0].is_file() && skipped.is_empty() && failed.is_empty() { self.open_file(&copied[0].to_string_lossy(), None, window, cx); }
+        let dir_name = dir.rsplit('/').next().unwrap_or("").to_string();
+        if let Some(f) = failed.first() { self.toast(format!("复制失败：{f}"), true, cx); }
+        else if !skipped.is_empty() { self.toast(format!("已复制 {} 项；「{}」已存在，已跳过", copied.len(), skipped.join("」「")), true, cx); }
+        else { self.toast(format!("已复制 {} 项到「{dir_name}」", copied.len()), false, cx); }
+    }
+
+    /// 编辑区外包一层：标签拖到左 / 右边缘时画「松手分屏」的半边提示，并处理松手
+    fn editor_zone(&self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme().clone();
+        let split = match self.hint(cx) { Some(DropHint::Split(side)) => Some(*side), _ => None };
+        div().id("editor-zone").flex_1().min_h_0().flex().flex_col().relative()
+            .on_drag_move::<DragTab>(cx.listener(|this, ev: &DragMoveEvent<DragTab>, _, cx| this.editor_drag_over(ev.bounds, ev.event.position, cx)))
+            .on_drop::<DragTab>(cx.listener(|this, d: &DragTab, window, cx| this.drop_tab_in_editor(d.ix, window, cx)))
+            .child(body)
+            .children(split.map(|side| {
+                let d = div().absolute().top_0().bottom_0().w(relative(0.5)).rounded(px(6.)).bg(t.accent_soft).border_2().border_color(t.accent_line);
+                if side == dnd::Side::Left { d.left_0() } else { d.right_0() }
+            }))
+            .into_any_element()
+    }
+
+    /// 中间区域外包一层：Finder 拖入 / 文件树里拖出的文件松手即打开；拖动途中整块高亮
+    fn center_drop(&self, center: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme().clone();
+        let open = matches!(self.hint(cx), Some(DropHint::OpenFiles));
+        let label = if self.root.is_none() { "松手打开文件夹" } else { "松手打开文件" };
+        div().id("center-drop").flex_1().min_w_0().flex().relative()
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.center_drag_over(true, ev.bounds, ev.event.position, cx)))
+            .on_drag_move::<DragEntry>(cx.listener(|this, ev: &DragMoveEvent<DragEntry>, _, cx| { let file = !ev.drag(cx).is_dir; this.center_drag_over(file, ev.bounds, ev.event.position, cx) }))
+            .on_drop::<ExternalPaths>(cx.listener(|this, e: &ExternalPaths, window, cx| this.open_external(e.paths().to_vec(), window, cx)))
+            .on_drop::<DragEntry>(cx.listener(|this, d: &DragEntry, window, cx| this.open_dragged_entry(d, window, cx)))
+            .child(center)
+            .when(open, |d| d.child(
+                div().absolute().top(px(6.)).bottom(px(6.)).left(px(6.)).right(px(6.)).rounded(px(10.)).bg(t.accent_soft).border_2().border_color(t.accent_line)
+                    .flex().items_center().justify_center().text_color(t.accent).font_weight(FontWeight::SEMIBOLD).child(label)))
+            .into_any_element()
+    }
+
     // ---------- 渲染：各部分 ----------
 
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1250,29 +1640,70 @@ impl Workspace {
     fn file_tree(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let n = self.rows.len();
-        if n == 0 { return div().p(px(24.)).text_color(t.faint).flex().justify_center().child("空文件夹").into_any_element(); }
-        uniform_list("tree", n, cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
-            let t = cx.theme().clone();
-            range.map(|ix| {
-                let row = this.rows[ix].clone();
-                let sel = this.selected.as_deref() == Some(row.path.as_str());
-                let rel = this.rel(&row.path);
-                let st = this.changes.iter().find(|c| c.path == rel || (row.is_dir && c.path.starts_with(&format!("{rel}/")))).map(|c| c.status);
-                let (p1, p2, p3) = (row.path.clone(), row.path.clone(), row.path.clone());
-                let is_dir = row.is_dir;
-                div().id(("row", ix)).h(px(26.)).mx(px(6.)).pl(px(6. + row.depth as f32 * 14.)).pr(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).cursor_pointer()
-                    .text_color(if sel { t.text } else { t.dim }).when(sel, |d| d.bg(t.accent_soft)).hover(|s| s.bg(t.hover).text_color(t.text))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if is_dir { if !this.expanded.remove(&p1) { this.expanded.insert(p1.clone()); } this.selected = Some(p1.clone()); this.refresh(cx); }
-                        else { this.open_file(&p1, None, window, cx); }
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| { this.menu = Some(ContextMenu { pos: ev.position, path: p2.clone(), is_dir }); this.selected = Some(p3.clone()); cx.notify(); }))
-                    .child(div().w(px(12.)).flex_none().when(row.is_dir, |d| d.child(icon("chevron", 10., t.faint).when(row.expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.25)))))))
-                    .child(if row.is_dir { icon("folder", 14., t.dim).into_any_element() } else { file_icon(&row.name, cx).into_any_element() })
-                    .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
-                    .when_some(st, |d, s| d.child(div().text_size(px(10.)).font_family(MONO_FONT).font_weight(FontWeight::BOLD).text_color(match s { 'D' => t.del, 'M' => t.modified, _ => t.add }).child(if s == '?' { "U".to_string() } else { s.to_string() })))
-            }).collect::<Vec<_>>()
-        })).track_scroll(self.tree_scroll.clone()).flex_1().pb(px(10.)).into_any_element()
+        let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+        let root_hint = matches!(self.hint(cx), Some(DropHint::TreeDir(d)) if *d == root);
+        let inner = if n == 0 {
+            div().p(px(24.)).text_color(t.faint).flex().justify_center().child("空文件夹").into_any_element()
+        } else {
+            uniform_list("tree", n, cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
+                let t = cx.theme().clone();
+                let root = this.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+                // 拖动中要高亮的目录（根目录由外层整块高亮，行里不重复）
+                let hint_dir = match this.hint(cx) { Some(DropHint::TreeDir(d)) if *d != root => Some(d.clone()), _ => None };
+                range.map(|ix| {
+                    let row = this.rows[ix].clone();
+                    let sel = this.selected.as_deref() == Some(row.path.as_str());
+                    let in_hint = hint_dir.as_deref().is_some_and(|d| dnd::is_under(&row.path, d));
+                    let rel = this.rel(&row.path);
+                    let st = this.changes.iter().find(|c| c.path == rel || (row.is_dir && c.path.starts_with(&format!("{rel}/")))).map(|c| c.status);
+                    let (p1, p2, p3) = (row.path.clone(), row.path.clone(), row.path.clone());
+                    let (p4, p5, p6) = (row.path.clone(), row.path.clone(), row.path.clone());
+                    let is_dir = row.is_dir;
+                    div().id(("row", ix)).h(px(26.)).mx(px(6.)).pl(px(6. + row.depth as f32 * 14.)).pr(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).cursor_pointer()
+                        .text_color(if sel { t.text } else { t.dim }).when(sel, |d| d.bg(t.accent_soft)).when(in_hint, |d| d.bg(t.accent_soft)).hover(|s| s.bg(t.hover).text_color(t.text))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if is_dir { if !this.expanded.remove(&p1) { this.expanded.insert(p1.clone()); } this.selected = Some(p1.clone()); this.refresh(cx); }
+                            else { this.open_file(&p1, None, window, cx); }
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| { this.menu = Some(ContextMenu { pos: ev.position, path: p2.clone(), is_dir }); this.selected = Some(p3.clone()); cx.notify(); }))
+                        // 拖动（#15）：幽灵预览 + 落点高亮 + 松手移动 / 复制
+                        .on_drag(DragEntry { path: row.path.clone(), name: row.name.clone(), is_dir }, |d, off, _, cx| cx.new(|_| Ghost { name: d.name.clone(), is_dir: d.is_dir, offset: off }))
+                        .on_drag_move::<DragEntry>(cx.listener(move |this, ev: &DragMoveEvent<DragEntry>, _, cx| {
+                            if !ev.bounds.contains(&ev.event.position) { return; }
+                            let src = ev.drag(cx).path.clone();
+                            this.tree_drag_over(Some((&p4, is_dir)), Some(&src), true, cx);
+                        }))
+                        .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                            if !ev.bounds.contains(&ev.event.position) { return; }
+                            this.tree_drag_over(Some((&p5, is_dir)), None, true, cx);
+                        }))
+                        .on_drop::<DragEntry>(cx.listener(move |this, d: &DragEntry, window, cx| this.move_entry(&d.path, &p6, is_dir, window, cx)))
+                        .on_drop::<ExternalPaths>(cx.listener({ let p = row.path.clone(); move |this, e: &ExternalPaths, window, cx| this.drop_external_on_tree(e.paths().to_vec(), &p, is_dir, window, cx) }))
+                        .child(div().w(px(12.)).flex_none().when(row.is_dir, |d| d.child(icon("chevron", 10., t.faint).when(row.expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.25)))))))
+                        .child(if row.is_dir { icon("folder", 14., t.dim).into_any_element() } else { file_icon(&row.name, cx).into_any_element() })
+                        .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+                        .when_some(st, |d, s| d.child(div().text_size(px(10.)).font_family(MONO_FONT).font_weight(FontWeight::BOLD).text_color(match s { 'D' => t.del, 'M' => t.modified, _ => t.add }).child(if s == '?' { "U".to_string() } else { s.to_string() })))
+                }).collect::<Vec<_>>()
+            })).track_scroll(self.tree_scroll.clone()).flex_1().pb(px(10.)).into_any_element()
+        };
+        // 外层：树的空白处就是「根目录」落点；拖动离开整棵树时清掉提示
+        div().id("tree-drop").flex_1().min_h_0().flex().flex_col().when(root_hint, |d| d.bg(t.accent_soft))
+            .on_drag_move::<DragEntry>(cx.listener(|this, ev: &DragMoveEvent<DragEntry>, _, cx| {
+                let src = ev.drag(cx).path.clone();
+                this.tree_drag_over(None, Some(&src), ev.bounds.contains(&ev.event.position), cx);
+            }))
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                this.tree_drag_over(None, None, ev.bounds.contains(&ev.event.position), cx);
+            }))
+            .on_drop::<DragEntry>(cx.listener(|this, d: &DragEntry, window, cx| {
+                let Some(root) = this.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+                this.move_entry(&d.path, &root, true, window, cx)
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(|this, e: &ExternalPaths, window, cx| {
+                let Some(root) = this.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+                this.drop_external_on_tree(e.paths().to_vec(), &root, true, window, cx)
+            }))
+            .child(inner)
     }
 
     fn search_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1418,22 +1849,35 @@ impl Workspace {
 
     fn tabs_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
-        div().id("tabs-bar").h(px(38.)).flex_none().flex().items_end().px(px(6.)).gap(px(2.)).bg(t.panel).border_b_1().border_color(t.border).overflow_x_scroll().track_scroll(&self.tabs_scroll).children(self.tabs.iter().enumerate().map(|(i, tab)| {
+        div().id("tabs-bar").h(px(38.)).flex_none().flex().items_end().px(px(6.)).gap(px(2.)).bg(t.panel).border_b_1().border_color(t.border).overflow_x_scroll().track_scroll(&self.tabs_scroll)
+            .on_drop::<DragTab>(cx.listener(|this, d: &DragTab, window, cx| { let last = this.tabs.len().saturating_sub(1); this.move_tab(d.ix, last, window, cx) }))
+            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
             let on = self.active == Some(i);
             let dirty = tab.editor.read(cx).is_dirty();
             let reviewing = tab.editor.read(cx).in_review();
+            let pinned = tab.pinned;
             let name = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
             let p = tab.path.clone();
             div().id(("tab", i)).h(px(32.)).max_w(px(220.)).pl(px(12.)).pr(px(6.)).flex().items_center().gap(px(8.)).rounded_tl(px(9.)).rounded_tr(px(9.)).cursor_pointer().relative()
                 .text_color(if on { t.text } else { t.dim }).when(on, |d| d.bg(t.bg)).hover(|s| s.bg(if on { t.bg } else { t.hover }).text_color(t.text))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_file(&p, None, window, cx)))
-                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close_tab(i, window, cx)))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| { if !this.tabs.get(i).is_some_and(|t| t.pinned) { this.close_tab(i, window, cx); } }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| { this.menu = None; this.tab_menu = Some(TabMenu { pos: ev.position, ix: i }); cx.notify(); }))
+                .on_drag(DragTab { ix: i, name: name.clone() }, |d, off, _, cx| cx.new(|_| Ghost { name: d.name.clone(), is_dir: false, offset: off }))
+                .drag_over::<DragTab>(move |s, d, _, cx| {
+                    // 悬停的标签：底色 + 朝向被拖标签的那一侧画边线，表示松手后被拖的标签会落在这里（Zed 同）
+                    let t = cx.theme();
+                    let s = s.bg(t.accent_soft);
+                    if i < d.ix { s.border_l_2().border_color(t.accent) } else if i > d.ix { s.border_r_2().border_color(t.accent) } else { s }
+                })
+                .on_drop::<DragTab>(cx.listener(move |this, d: &DragTab, window, cx| this.move_tab(d.ix, i, window, cx)))
+                .on_drop::<DragEntry>(cx.listener(|this, d: &DragEntry, window, cx| this.open_dragged_entry(d, window, cx)))
                 .when(on, |d| d.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.)).rounded(px(2.)).bg(t.accent)))
                 .child(file_icon(&name, cx))
                 .child(div().truncate().child(name))
                 .child(div().id(("tx", i)).size(px(18.)).rounded(px(5.)).flex().items_center().justify_center().text_color(t.faint).hover(|s| s.bg(t.press).text_color(t.text))
-                    .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.close_tab(i, window, cx); }))
-                    .child(if dirty || reviewing { div().size(px(7.)).rounded_full().bg(t.accent).into_any_element() } else { icon("x", 12., t.faint).into_any_element() }))
+                    .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); if pinned { this.toggle_pin(i, cx); } else { this.close_tab(i, window, cx); } }))
+                    .child(if pinned { icon("pin", 12., t.accent).into_any_element() } else if dirty || reviewing { div().size(px(7.)).rounded_full().bg(t.accent).into_any_element() } else { icon("x", 12., t.faint).into_any_element() }))
         }))
     }
 
@@ -1591,7 +2035,7 @@ impl Render for Workspace {
             div().flex_1().min_w_0().flex().flex_col().bg(t.bg)
                 .child(self.tabs_bar(cx))
                 .children(if self.split { None } else { self.breadcrumbs(None, cx) })
-                .child(match &editor {
+                .child({ let zone = match &editor {
                     Some(e) if self.split && self.left_tab < self.tabs.len() && self.right_tab < self.tabs.len() => {
                         let popups: Vec<AnyElement> = [
                             review.map(|r| r.into_any_element()),
@@ -1615,7 +2059,7 @@ impl Render for Workspace {
                     }
                     Some(e) => div().flex_1().min_h_0().relative().child(e.clone()).when(self.find_open, |d| d.child(self.find_bar(cx))).children(review).when_some(self.inline.clone(), |d, i| d.child(i)).children(self.completion_view(cx)).children(self.hover_view(cx)).into_any_element(),
                     None => div().flex_1().flex().items_center().justify_center().flex_col().gap(px(6.)).child(div().text_size(px(26.)).font_weight(FontWeight::BOLD).child("选一个文件开始")).child(div().text_color(t.dim).child("⌘P 跳转文件 · ⌘L 和 AI 对话")).into_any_element(),
-                })
+                }; self.editor_zone(zone, cx) })
                 .when(self.term_t > 0.01, |d| d
                     .child(self.handle_h(cx))
                     .child(div().flex_none().h(px(self.term_h * self.term_t)).overflow_hidden().bg(t.bg).flex().flex_col()
@@ -1624,6 +2068,7 @@ impl Render for Workspace {
                         .child(div().flex_1().min_h_0().children(self.terminal.clone()))))
                 .into_any_element()
         };
+        let center = self.center_drop(center, cx);
 
         let overlay = match &self.overlay {
             Overlay::Palette(p) => Some(p.clone().into_any_element()),
@@ -1634,6 +2079,7 @@ impl Render for Workspace {
 
         div().id("workspace").size_full().flex().flex_col().relative().bg(t.bg).text_color(t.text).font_family(UI_FONT).text_size(px(13.)).key_context("Workspace").track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save_active(cx)))
+            .on_action(cx.listener(|this, _: &UndoFileMove, window, cx| this.undo_file_move(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| { if let Some(a) = this.active { this.close_tab(a, window, cx); } }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| { if this.tabs.len() > 1 { let n = (this.active.unwrap_or(0) + 1) % this.tabs.len(); let p = this.tabs[n].path.clone(); this.open_file(&p, None, window, cx); } }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| { if this.tabs.len() > 1 { let n = (this.active.unwrap_or(0) + this.tabs.len() - 1) % this.tabs.len(); let p = this.tabs[n].path.clone(); this.open_file(&p, None, window, cx); } }))
@@ -1697,6 +2143,7 @@ impl Render for Workspace {
             )
             .child(self.status_bar(cx))
             .children(self.context_menu(cx))
+            .children(self.tab_menu_view(window, cx))
             .children(overlay)
             .child(div().absolute().bottom(px(40.)).left_0().right_0().flex().flex_col().items_center().gap(px(8.)).children(self.toasts.iter().map(|ts| {
                 div().px(px(16.)).py(px(9.)).rounded(px(11.)).bg(t.elev).border_1().border_color(if ts.error { t.del } else { t.border_strong }).text_color(if ts.error { t.del } else { t.text })

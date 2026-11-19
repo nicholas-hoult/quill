@@ -19,7 +19,7 @@ actions!(
     [
         Save, CloseTab, NextTab, PrevTab, QuickOpen, CommandPalette, ToggleSidebar, ToggleTerminal, ToggleAgent,
         FocusAgent, ToggleModelMenu, ProjectSearch, OpenFolder, InlineAssist, AcceptReview, RejectReview, NewThread, OpenSettings, Quit,
-        ToggleTheme, FindReplace, ShowGit, ShowFiles, ApplyLatest, GotoSymbol, GotoLine, ShowOutline, GotoDefinition, ShowHover, TriggerCompletion, ShowProblems, SplitRight,
+        ToggleTheme, FindReplace, ShowGit, ShowFiles, ApplyLatest, GotoSymbol, GotoLine, ShowOutline, GotoDefinition, ShowHover, TriggerCompletion, ShowProblems, SplitRight, UndoFileMove,
     ]
 );
 
@@ -91,6 +91,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-a", ToggleAgent, None),
         KeyBinding::new("cmd-l", FocusAgent, None),
         KeyBinding::new("cmd-alt-/", ToggleModelMenu, None), // 与 Zed 一致
+        // 只在焦点不在编辑器 / 输入框时生效（它们的 cmd-z 上下文更深、优先）：拖动移动文件后焦点会回到工作区，⌘Z 撤销这次移动
+        KeyBinding::new("cmd-z", UndoFileMove, Some("Workspace")),
         KeyBinding::new("cmd-shift-f", ProjectSearch, None),
         KeyBinding::new("cmd-o", OpenFolder, None),
         KeyBinding::new("cmd-k", InlineAssist, Some("Editor")),

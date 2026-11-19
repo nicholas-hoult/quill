@@ -14,6 +14,8 @@ mod buffer;
 mod caret;
 mod context;
 mod diff;
+mod dnd;
+mod tabmenu;
 mod editor;
 mod editor_element;
 mod fuzzy;
