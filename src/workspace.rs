@@ -169,6 +169,8 @@ pub struct Workspace {
     find_open: bool,
     tabs_scroll: ScrollHandle,
     split: bool,
+    /// 分屏方向：true = 上下叠放（left_tab / right_tab 此时是上 / 下窗格）
+    split_down: bool,
     left_tab: usize,
     right_tab: usize,
     focus_right: bool,
@@ -294,7 +296,7 @@ impl Workspace {
         let mut this = Self {
             focus: cx.focus_handle(), root: None, files: vec![], tabs: vec![], active: None, expanded: HashSet::new(), rows: vec![], tree_scroll: UniformListScrollHandle::new(),
             selected: None, side_view: SideView::Files, sidebar: settings.sidebar, agent_open: settings.agent_open, side_w: settings.side_w.clamp(180.0, 520.0), agent_w: settings.agent_w.clamp(320.0, 900.0), side_t: if settings.sidebar { 1.0 } else { 0.0 }, agent_t: if settings.agent_open { 1.0 } else { 0.0 }, resizing: None,
-            overlay: Overlay::None, menu: None, tab_menu: None, tab_list: None, tab_list_scroll: ScrollHandle::new(), scroll_frames: 0, last_session: String::new(), agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
+            overlay: Overlay::None, menu: None, tab_menu: None, tab_list: None, tab_list_scroll: ScrollHandle::new(), scroll_frames: 0, last_session: String::new(), agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, split_down: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
             inline: None, changes: vec![], branch: None, lsp_tx, lsp: HashMap::new(), lsp_ready: HashSet::new(), diags: HashMap::new(), doc_versions: HashMap::new(), change_seq: HashMap::new(), last_len: HashMap::new(), hover: None, completion: None, comp_seq: 0, symbols: vec![], symbols_key: (String::new(), u64::MAX), outline_scroll: UniformListScrollHandle::new(), settings, toasts: vec![], toast_seq: 0, recents: load_recents(), _subs: subs,
         };
         this.apply_theme(window, cx);
@@ -714,6 +716,7 @@ impl Workspace {
         self.tabs.clear();
         self.active = None;
         self.split = false;
+        self.split_down = false;
         self.left_tab = 0;
         self.right_tab = 0;
         self.focus_right = false;
@@ -748,7 +751,7 @@ impl Workspace {
             tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
             pinned_count: self.pinned_count(),
             active: self.active.and_then(path_of),
-            split: if self.split { path_of(self.left_tab).zip(path_of(self.right_tab)).map(|(left, right)| session::Split { left, right, focus_right: self.focus_right }) } else { None },
+            split: if self.split { path_of(self.left_tab).zip(path_of(self.right_tab)).map(|(left, right)| session::Split { left, right, focus_right: self.focus_right, down: self.split_down }) } else { None },
         }
     }
 
@@ -776,8 +779,8 @@ impl Workspace {
         let order = |p: &str| plan.tabs.iter().position(|t| t == p);
         for tab in self.tabs.iter_mut() { tab.pinned = order(&tab.path).is_some_and(|i| i < plan.pinned_count); }
         let idx = |this: &Self, i: usize| plan.tabs.get(i).and_then(|p| this.tabs.iter().position(|t| &t.path == p));
-        if let Some((l, r, focus_right)) = plan.split {
-            if let (Some(l), Some(r)) = (idx(self, l), idx(self, r)) { self.split = true; self.left_tab = l; self.right_tab = r; self.focus_right = focus_right; }
+        if let Some(sp) = &plan.split {
+            if let (Some(l), Some(r)) = (idx(self, sp.first), idx(self, sp.second)) { self.split = true; self.split_down = sp.down; self.left_tab = l; self.right_tab = r; self.focus_right = sp.focus_second; }
         }
         // 最后打开激活的标签：它拿到焦点，分屏时落在对应窗格
         if let Some(path) = plan.active.and_then(|a| plan.tabs.get(a)).cloned() { self.open_file(&path, None, window, cx); }
@@ -830,11 +833,16 @@ impl Workspace {
         self.scroll_frames = 3;
     }
 
-    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+    fn toggle_split(&mut self, cx: &mut Context<Self>) { self.toggle_split_dir(false, cx) }
+
+    /// 拆分 / 取消拆分：`down` = 上下叠放（⌥⌘S / 命令面板「向下拆分」），否则左右并排（⌘\）。
+    /// 已经拆分时不管哪个方向，都是取消分屏。
+    fn toggle_split_dir(&mut self, down: bool, cx: &mut Context<Self>) {
         if self.split { self.split = false; cx.notify(); return; }
         let Some(a) = self.active else { return };
-        let Some(o) = (0..self.tabs.len()).rev().find(|&i| i != a) else { self.toast("再打开一个文件才能向右拆分", false, cx); return };
+        let Some(o) = (0..self.tabs.len()).rev().find(|&i| i != a) else { self.toast(if down { "再打开一个文件才能向下拆分" } else { "再打开一个文件才能向右拆分" }, false, cx); return };
         self.split = true;
+        self.split_down = down;
         self.left_tab = a;
         self.right_tab = o;
         self.focus_right = false;
@@ -1117,7 +1125,7 @@ impl Workspace {
             CommandItem { title: "切换侧栏", keys: "⌘B" }, CommandItem { title: "切换 AI 对话", keys: "⇧⌘A" }, CommandItem { title: "聚焦对话输入框", keys: "⌘L" },
             CommandItem { title: "在项目中搜索", keys: "⇧⌘F" }, CommandItem { title: "查看 Git 改动", keys: "" }, CommandItem { title: "就地改写（Inline Assist）", keys: "⌘K" },
             CommandItem { title: "在文件中查找", keys: "⌘F" }, CommandItem { title: "新建对话", keys: "" }, CommandItem { title: "打开设置", keys: "⌘," },
-            CommandItem { title: "切换深色 / 浅色", keys: "" }, CommandItem { title: "关闭当前标签页", keys: "⌘W" }, CommandItem { title: "应用最近的代码块", keys: "⇧⌘↵" }, CommandItem { title: "切换终端", keys: "⌘J" }, CommandItem { title: "跳转到符号", keys: "⇧⌘O" }, CommandItem { title: "跳转到行", keys: "⌃G" }, CommandItem { title: "查看符号大纲", keys: "" }, CommandItem { title: "查找并替换", keys: "⌥⌘F" }, CommandItem { title: "切换自动换行", keys: "⌥Z" }, CommandItem { title: "转到定义", keys: "F12" }, CommandItem { title: "显示悬停信息", keys: "⌘I" }, CommandItem { title: "触发补全", keys: "⌃Space" }, CommandItem { title: "查看问题", keys: "" }, CommandItem { title: "折叠全部", keys: "" }, CommandItem { title: "展开全部", keys: "" }, CommandItem { title: "折叠当前块", keys: "⌥⌘[" }, CommandItem { title: "向右拆分 / 取消拆分", keys: "⌘\\" }, CommandItem { title: "选中下一处相同内容", keys: "⌘D" }, CommandItem { title: "选中全部相同内容", keys: "⇧⌘L" }, CommandItem { title: "恢复 Agent 最近一次改动之前的状态", keys: "" }, CommandItem { title: "选择权限模式（Claude Code）", keys: "⇧Tab" }, CommandItem { title: "选择模型与思考强度（Claude Code）", keys: "⌘⌥/" }, CommandItem { title: "撤销文件移动", keys: "⌘Z" },
+            CommandItem { title: "切换深色 / 浅色", keys: "" }, CommandItem { title: "关闭当前标签页", keys: "⌘W" }, CommandItem { title: "应用最近的代码块", keys: "⇧⌘↵" }, CommandItem { title: "切换终端", keys: "⌘J" }, CommandItem { title: "跳转到符号", keys: "⇧⌘O" }, CommandItem { title: "跳转到行", keys: "⌃G" }, CommandItem { title: "查看符号大纲", keys: "" }, CommandItem { title: "查找并替换", keys: "⌥⌘F" }, CommandItem { title: "切换自动换行", keys: "⌥Z" }, CommandItem { title: "转到定义", keys: "F12" }, CommandItem { title: "显示悬停信息", keys: "⌘I" }, CommandItem { title: "触发补全", keys: "⌃Space" }, CommandItem { title: "查看问题", keys: "" }, CommandItem { title: "折叠全部", keys: "" }, CommandItem { title: "展开全部", keys: "" }, CommandItem { title: "折叠当前块", keys: "⌥⌘[" }, CommandItem { title: "向右拆分 / 取消拆分", keys: "⌘\\" }, CommandItem { title: "选中下一处相同内容", keys: "⌘D" }, CommandItem { title: "选中全部相同内容", keys: "⇧⌘L" }, CommandItem { title: "恢复 Agent 最近一次改动之前的状态", keys: "" }, CommandItem { title: "选择权限模式（Claude Code）", keys: "⇧Tab" }, CommandItem { title: "选择模型与思考强度（Claude Code）", keys: "⌘⌥/" }, CommandItem { title: "撤销文件移动", keys: "⌘Z" }, CommandItem { title: "向下拆分 / 取消分屏", keys: "⌥⌘S" },
         ]
     }
 
@@ -1181,6 +1189,7 @@ impl Workspace {
             32 => { self.focus_agent(window, cx); self.agent.update(cx, |a, cx| a.toggle_mode_menu(cx)); }
             33 => { self.focus_agent(window, cx); self.agent.update(cx, |a, cx| a.toggle_config_menu(cx)); }
             34 => self.undo_file_move(window, cx),
+            35 => self.toggle_split_dir(true, cx),
             _ => {}
         }
     }
@@ -1475,6 +1484,7 @@ impl Workspace {
             ("tree", "在文件树中定位".into(), in_project),
             ("", String::new(), true),
             ("split", if self.split { "取消分屏".into() } else { "拆分到右侧".into() }, can_split),
+            ("split-down", "拆分到下方".into(), !self.split && self.tabs.len() >= 2),
             ("pin", if tab.pinned { "取消固定".into() } else { "固定标签".into() }, true),
         ];
         let w = 190.;
@@ -1512,6 +1522,7 @@ impl Workspace {
                                         "finder" => { let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn(); }
                                         "tree" => this.reveal_in_tree(&path, cx),
                                         "split" => if this.split { this.split = false; } else { this.split_with(ix, dnd::Side::Right, window, cx); },
+                                        "split-down" => this.split_with(ix, dnd::Side::Bottom, window, cx),
                                         _ => this.toggle_pin(ix, cx),
                                     }
                                     cx.notify();
@@ -1540,8 +1551,10 @@ impl Workspace {
     fn split_with(&mut self, ix: usize, side: dnd::Side, window: &mut Window, cx: &mut Context<Self>) {
         let Some(other) = self.active.filter(|&a| a != ix).or_else(|| (0..self.tabs.len()).rev().find(|&i| i != ix)) else { return };
         self.split = true;
-        match side { dnd::Side::Left => { self.left_tab = ix; self.right_tab = other; } dnd::Side::Right => { self.left_tab = other; self.right_tab = ix; } }
-        self.focus_right = side == dnd::Side::Right;
+        // 被拖的标签：左 / 上 → 第一个窗格；右 / 下 → 第二个窗格
+        if side.dragged_first() { self.left_tab = ix; self.right_tab = other; } else { self.left_tab = other; self.right_tab = ix; }
+        self.split_down = side.is_vertical();
+        self.focus_right = !side.dragged_first();
         self.active = Some(ix);
         let rel = self.rel(&self.tabs[ix].path);
         self.set_agent_file(Some(rel), cx);
@@ -1635,8 +1648,14 @@ impl Workspace {
             .on_drop::<DragTab>(cx.listener(|this, d: &DragTab, window, cx| this.drop_tab_in_editor(d.ix, window, cx)))
             .child(body)
             .children(split.map(|side| {
-                let d = div().absolute().top_0().bottom_0().w(relative(0.5)).rounded(px(6.)).bg(t.accent_soft).border_2().border_color(t.accent_line);
-                if side == dnd::Side::Left { d.left_0() } else { d.right_0() }
+                // 新窗格会占的那一半：左 / 右半边，或上 / 下半边
+                let d = div().absolute().rounded(px(6.)).bg(t.accent_soft).border_2().border_color(t.accent_line);
+                match side {
+                    dnd::Side::Left => d.top_0().bottom_0().left_0().w(relative(0.5)),
+                    dnd::Side::Right => d.top_0().bottom_0().right_0().w(relative(0.5)),
+                    dnd::Side::Top => d.left_0().right_0().top_0().h(relative(0.5)),
+                    dnd::Side::Bottom => d.left_0().right_0().bottom_0().h(relative(0.5)),
+                }
             }))
             .into_any_element()
     }
@@ -2193,9 +2212,11 @@ impl Render for Workspace {
                         let eds = [self.tabs[li].editor.clone(), self.tabs[ri].editor.clone()];
                         let _ = e;
                         let mut popups = Some(popups);
-                        div().flex_1().min_h_0().flex().children(crumbs.into_iter().zip(eds).enumerate().map(|(k, (crumb, ed))| {
+                        let down = self.split_down;
+                        div().flex_1().min_h_0().flex().when(down, |d| d.flex_col()).children(crumbs.into_iter().zip(eds).enumerate().map(|(k, (crumb, ed))| {
                             let focused = (k == 1) == self.focus_right;
-                            div().flex_1().min_w_0().flex().flex_col().when(k == 1, |d| d.border_l_1().border_color(t.border))
+                            // 两个窗格各占一半；中间的分隔线：并排是竖线，叠放是横线
+                            div().flex_1().min_w_0().min_h_0().flex().flex_col().when(k == 1, |d| if down { d.border_t_1().border_color(t.border) } else { d.border_l_1().border_color(t.border) })
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.focus_pane(k == 1, cx)))
                                 .children(crumb)
                                 .child(div().flex_1().min_h_0().relative().child(ed).when(focused, |d| d.children(popups.take().unwrap_or_default())))
@@ -2232,6 +2253,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| { this.sidebar = !this.sidebar; this.save_layout(); cx.notify(); }))
             .on_action(cx.listener(|this, _: &SplitRight, _, cx| this.toggle_split(cx)))
+            .on_action(cx.listener(|this, _: &SplitDown, _, cx| this.toggle_split_dir(true, cx)))
             .on_action(cx.listener(|this, _: &GotoDefinition, window, cx| this.goto_definition(window, cx)))
             .on_action(cx.listener(|this, _: &ShowHover, _, cx| this.show_hover(cx)))
             .on_action(cx.listener(|this, _: &TriggerCompletion, _, cx| this.request_completion(true, cx)))

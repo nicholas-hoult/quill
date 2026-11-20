@@ -116,7 +116,14 @@ pub fn remap_index(i: usize, from: usize, to: usize) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Side { Left, Right }
+pub enum Side { Left, Right, Top, Bottom }
+
+impl Side {
+    /// 上 / 下边缘：两个窗格上下叠放（Zed 的 `SplitDirection::Up / Down`）；左 / 右是左右并排
+    pub fn is_vertical(self) -> bool { matches!(self, Side::Top | Side::Bottom) }
+    /// 被拖的标签放在第一个窗格（左 / 上）还是第二个（右 / 下）
+    pub fn dragged_first(self) -> bool { matches!(self, Side::Left | Side::Top) }
+}
 
 /// 文件树里被拖动的条目（GPUI 拖动值）
 #[derive(Clone, Debug)]
@@ -144,15 +151,15 @@ pub enum DropHint {
     Split(Side),
 }
 
-/// 标签拖到编辑区时的分屏落点（Zed `handle_drag_move`）：光标离边缘不到「短边 × frac」就算落在该边。
-/// Quill 只支持左右分屏，所以上 / 下边缘不算（返回 `None`，按普通落点处理）。
+/// 标签拖到编辑区时的分屏落点（Zed `handle_drag_move`）：光标离边缘不到「短边 × frac」就算落在该边，
+/// 取最近的那条边；上 / 下边缘 = 上下拆分，左 / 右边缘 = 左右拆分。
 pub fn split_zone(x: f32, y: f32, w: f32, h: f32, frac: f32) -> Option<Side> {
     let size = w.min(h) * frac;
     let (l, r, t, b) = (x, w - x, y, h - y);
     let near = l < size || r < size || t < size || b < size;
     if !near { return None; }
     // 取最近的边；并列时按 Zed 的顺序（上、右、下、左）先到先得
-    let edges = [(t, None), (r, Some(Side::Right)), (b, None), (l, Some(Side::Left))];
+    let edges = [(t, Some(Side::Top)), (r, Some(Side::Right)), (b, Some(Side::Bottom)), (l, Some(Side::Left))];
     let mut best = edges[0];
     for e in &edges[1..] { if e.0 < best.0 { best = *e; } }
     best.1
@@ -318,18 +325,27 @@ mod tests {
     }
 
     #[test]
-    fn 分屏落点_只认左右边缘() {
+    fn 分屏落点_四个边缘() {
         // 1000x800，短边 800 × 0.2 = 160
         assert_eq!(split_zone(50., 400., 1000., 800., 0.2), Some(Side::Left));
         assert_eq!(split_zone(950., 400., 1000., 800., 0.2), Some(Side::Right));
         assert_eq!(split_zone(500., 400., 1000., 800., 0.2), None, "中间不分屏");
-        assert_eq!(split_zone(500., 50., 1000., 800., 0.2), None, "上边缘：Quill 不支持上下分屏");
-        assert_eq!(split_zone(500., 750., 1000., 800., 0.2), None, "下边缘同理");
-        // 靠近左边缘但更靠近上边缘：取最近的边（上），所以不分屏
-        assert_eq!(split_zone(100., 30., 1000., 800., 0.2), None);
+        assert_eq!(split_zone(500., 50., 1000., 800., 0.2), Some(Side::Top), "上边缘 = 上下拆分，新窗格在上");
+        assert_eq!(split_zone(500., 750., 1000., 800., 0.2), Some(Side::Bottom), "下边缘 = 上下拆分，新窗格在下");
+        // 靠近左边缘但更靠近上边缘：取最近的边（上）
+        assert_eq!(split_zone(100., 30., 1000., 800., 0.2), Some(Side::Top));
         assert_eq!(split_zone(30., 100., 1000., 800., 0.2), Some(Side::Left));
         // 刚好在阈值上不算
         assert_eq!(split_zone(160., 400., 1000., 800., 0.2), None);
+    }
+
+    #[test]
+    fn 拆分方向与窗格顺序() {
+        assert!(Side::Top.is_vertical() && Side::Bottom.is_vertical());
+        assert!(!Side::Left.is_vertical() && !Side::Right.is_vertical());
+        // 被拖的标签：左 / 上 → 第一个窗格；右 / 下 → 第二个窗格
+        assert!(Side::Left.dragged_first() && Side::Top.dragged_first());
+        assert!(!Side::Right.dragged_first() && !Side::Bottom.dragged_first());
     }
 
     fn tmp(tag: &str) -> PathBuf {

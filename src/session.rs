@@ -11,9 +11,14 @@ pub const MAX_TABS: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Split {
+    /// 第一个窗格（左 / 上）
     pub left: String,
+    /// 第二个窗格（右 / 下）
     pub right: String,
     pub focus_right: bool,
+    /// 上下叠放（旧会话文件没有这个字段，当作左右并排）
+    #[serde(default)]
+    pub down: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -36,9 +41,12 @@ pub struct Plan {
     pub tabs: Vec<String>,
     pub pinned_count: usize,
     pub active: Option<usize>,
-    /// (左窗格标签, 右窗格标签, 焦点在右窗格)
-    pub split: Option<(usize, usize, bool)>,
+    pub split: Option<PlanSplit>,
 }
+
+/// 下标都指向 `Plan.tabs`；`second` 是第二个窗格（右 / 下）
+#[derive(Debug, PartialEq)]
+pub struct PlanSplit { pub first: usize, pub second: usize, pub focus_second: bool, pub down: bool }
 
 pub fn encode(s: &Saved) -> String {
     serde_json::to_string(s).unwrap_or_default()
@@ -66,10 +74,10 @@ pub fn plan(saved: &Saved, exists: impl Fn(&str) -> bool) -> Plan {
     let ix = |p: &str| tabs.iter().position(|t| t == p);
     let split = saved.split.as_ref().and_then(|s| {
         let (l, r) = (ix(&s.left)?, ix(&s.right)?);
-        (l != r).then_some((l, r, s.focus_right))
+        (l != r).then_some(PlanSplit { first: l, second: r, focus_second: s.focus_right, down: s.down })
     });
     let active = match (&split, saved.active.as_deref().and_then(ix)) {
-        (Some((l, r, right)), _) => Some(if *right { *r } else { *l }),
+        (Some(sp), _) => Some(if sp.focus_second { sp.second } else { sp.first }),
         (None, Some(a)) => Some(a),
         (None, None) => tabs.len().checked_sub(1),
     };
@@ -98,7 +106,7 @@ mod tests {
     #[test]
     fn 编码解码往返一致() {
         let mut s = saved(&["/p/a.rs", "/p/b.rs"], 1, Some("/p/b.rs"));
-        s.split = Some(Split { left: "/p/a.rs".into(), right: "/p/b.rs".into(), focus_right: true });
+        s.split = Some(Split { left: "/p/a.rs".into(), right: "/p/b.rs".into(), focus_right: true, down: true });
         assert_eq!(decode(&encode(&s)), Some(s));
     }
 
@@ -110,6 +118,13 @@ mod tests {
         // 字段缺失用默认值（旧版本 / 手改的文件不会让应用起不来）
         assert_eq!(decode("{}"), Some(Saved::default()));
         assert_eq!(decode(r#"{"tabs":["/p/a.rs"]}"#), Some(saved(&["/p/a.rs"], 0, None)));
+    }
+
+    #[test]
+    fn 旧会话文件没有方向字段_当作左右并排() {
+        let old = r#"{"tabs":["/p/a","/p/b"],"pinned_count":0,"active":"/p/b","split":{"left":"/p/a","right":"/p/b","focus_right":true}}"#;
+        let s = decode(old).expect("旧格式要能读");
+        assert_eq!(s.split.as_ref().map(|x| x.down), Some(false));
     }
 
     #[test]
@@ -161,12 +176,15 @@ mod tests {
     #[test]
     fn 分屏两侧都在才恢复_激活标签跟随焦点窗格() {
         let mut s = saved(&["/p/a", "/p/b", "/p/c"], 0, Some("/p/c"));
-        s.split = Some(Split { left: "/p/a".into(), right: "/p/b".into(), focus_right: true });
+        s.split = Some(Split { left: "/p/a".into(), right: "/p/b".into(), focus_right: true, down: false });
         let p = plan(&s, all);
-        assert_eq!(p.split, Some((0, 1, true)));
+        assert_eq!(p.split, Some(PlanSplit { first: 0, second: 1, focus_second: true, down: false }));
         assert_eq!(p.active, Some(1), "active 始终等于聚焦窗格的标签，不能是分屏外的 c");
         s.split.as_mut().unwrap().focus_right = false;
         assert_eq!(plan(&s, all).active, Some(0));
+        // 上下拆分：方向原样带回
+        s.split.as_mut().unwrap().down = true;
+        assert_eq!(plan(&s, all).split, Some(PlanSplit { first: 0, second: 1, focus_second: false, down: true }));
         // 一侧的文件没了：不分屏，激活标签按原来记的
         let p = plan(&s, |f| f != "/p/b");
         assert_eq!(p.split, None);
@@ -176,7 +194,7 @@ mod tests {
     #[test]
     fn 分屏两侧是同一个标签_不恢复分屏() {
         let mut s = saved(&["/p/a", "/p/b"], 0, Some("/p/a"));
-        s.split = Some(Split { left: "/p/a".into(), right: "/p/a".into(), focus_right: false });
+        s.split = Some(Split { left: "/p/a".into(), right: "/p/a".into(), focus_right: false, down: false });
         assert_eq!(plan(&s, all).split, None);
     }
 
