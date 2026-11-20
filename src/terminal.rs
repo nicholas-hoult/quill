@@ -3,6 +3,8 @@ use crate::theme::{ActiveTheme, MONO_FONT};
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -10,6 +12,24 @@ use alacritty_terminal::tty::{self, Options as PtyOptions};
 use alacritty_terminal::vte::ansi::{Color as AColor, NamedColor, Rgb};
 use gpui::{prelude::*, *};
 use std::sync::Arc;
+
+/// 鼠标选区的类型：单击拖选字符，双击选词，三击选整行（alacritty 的 Simple / Semantic / Lines）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelKind { Chars, Word, Line }
+
+pub fn sel_kind(click_count: usize) -> SelKind {
+    match click_count { 0 | 1 => SelKind::Chars, 2 => SelKind::Word, _ => SelKind::Line }
+}
+
+/// 像素位置 → (列, 行, 落在格子的右半边)。超出终端区域时夹到边缘格：
+/// 拖到最左 / 最上是 0 列 0 行的左半边，拖到最右 / 最下是最后一格的右半边——这样拖过头也能选到行尾 / 末行。
+pub fn cell_at(x: f32, y: f32, origin_x: f32, origin_y: f32, cw: f32, ch: f32, cols: usize, lines: usize) -> (usize, usize, bool) {
+    let (cols, lines) = (cols.max(1), lines.max(1));
+    let (fx, fy) = ((x - origin_x) / cw.max(1.0), (y - origin_y) / ch.max(1.0));
+    let (col, right) = if fx < 0.0 { (0, false) } else if fx >= cols as f32 { (cols - 1, true) } else { (fx.floor() as usize, fx.fract() >= 0.5) };
+    let line = if fy < 0.0 { 0 } else { (fy.floor() as usize).min(lines - 1) };
+    (col, line, right)
+}
 
 #[derive(Clone)]
 struct Proxy(async_channel::Sender<TermEvent>);
@@ -34,6 +54,10 @@ pub struct TerminalView {
     lines: usize,
     cell_w: f32,
     cell_h: f32,
+    /// 上次绘制时终端区域的左上角（鼠标位置换算成格子用）
+    origin: Point<Pixels>,
+    /// 正在用鼠标拖选
+    dragging: bool,
     pub exited: bool,
     pub error: Option<String>,
 }
@@ -70,7 +94,7 @@ impl TerminalView {
                 }
             }).detach();
         }
-        Self { focus: cx.focus_handle(), term, tx, cols, lines, cell_w: 8.0, cell_h: 17.0, exited: started.is_err(), error: started.err() }
+        Self { focus: cx.focus_handle(), term, tx, cols, lines, cell_w: 8.0, cell_h: 17.0, origin: point(px(0.), px(0.)), dragging: false, exited: started.is_err(), error: started.err() }
     }
 
     fn write(&self, bytes: Vec<u8>) { if let Some(tx) = &self.tx { let _ = tx.send(Msg::Input(bytes.into())); } }
@@ -85,6 +109,13 @@ impl TerminalView {
             self.term.lock().resize(Size { cols, lines });
             if let Some(tx) = &self.tx { let _ = tx.send(Msg::Resize(WindowSize { num_lines: lines as u16, num_cols: cols as u16, cell_width: self.cell_w as u16, cell_height: self.cell_h as u16 })); }
         }
+    }
+
+    /// 窗口内的鼠标位置 → 终端网格坐标（考虑向上翻看历史时的偏移）
+    fn grid_point(&self, pos: Point<Pixels>) -> (GridPoint, Side) {
+        let (col, line, right) = cell_at(f32::from(pos.x), f32::from(pos.y), f32::from(self.origin.x), f32::from(self.origin.y), self.cell_w, self.cell_h, self.cols, self.lines);
+        let off = self.term.lock().grid().display_offset() as i32;
+        (GridPoint::new(Line(line as i32 - off), Column(col)), if right { Side::Right } else { Side::Left })
     }
 
     pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -186,7 +217,23 @@ impl Render for TerminalView {
         let entity2 = entity.clone();
         div().id("terminal").size_full().bg(t.bg).pl(px(14.)).pt(px(2.)).key_context("Terminal").track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| window.focus(&this.focus)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus);
+                // 按下就开始新选区（单击 + 拖动选字符，双击选词，三击选行）；单击没拖动的是空选区，等于清掉旧选区
+                let (p, side) = this.grid_point(ev.position);
+                let ty = match sel_kind(ev.click_count) { SelKind::Chars => SelectionType::Simple, SelKind::Word => SelectionType::Semantic, SelKind::Line => SelectionType::Lines };
+                this.term.lock().selection = Some(Selection::new(ty, p, side));
+                this.dragging = true;
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.dragging || ev.pressed_button != Some(MouseButton::Left) { return; }
+                let (p, side) = this.grid_point(ev.position);
+                if let Some(sel) = this.term.lock().selection.as_mut() { sel.update(p, side); }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| { this.dragging = false; cx.notify(); }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| { this.dragging = false; cx.notify(); }))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 let d = ev.delta.pixel_delta(px(this.cell_h));
                 let lines = (f32::from(d.y) / this.cell_h).round() as i32;
@@ -200,7 +247,7 @@ impl Render for TerminalView {
                         let run = TextRun { len: 1, font: f, color: hsla(0., 0., 1., 1.), background_color: None, underline: None, strikethrough: None };
                         let sh = window.text_system().shape_line("M".into(), px(12.5), &[run], None);
                         let (cw, ch) = (f32::from(sh.width), 17.0);
-                        entity.update(cx, |t, _| { t.cell_w = cw; t.cell_h = ch; t.resize_to(f32::from(bounds.size.width) - 14.0, f32::from(bounds.size.height) - 2.0); });
+                        entity.update(cx, |t, _| { t.cell_w = cw; t.cell_h = ch; t.origin = bounds.origin; t.resize_to(f32::from(bounds.size.width) - 14.0, f32::from(bounds.size.height) - 2.0); });
                         bounds
                     },
                     move |bounds, _, window, cx| {
@@ -286,5 +333,45 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cell_at, sel_kind, SelKind}; // 不用 super::*：会引入 gpui 的 test 宏
+
+    // 终端区域：左上角 (100, 50)，格子 8 x 17，80 列 x 24 行
+    fn at(x: f32, y: f32) -> (usize, usize, bool) { cell_at(x, y, 100., 50., 8., 17., 80, 24) }
+
+    #[test]
+    fn 鼠标位置换算成格子_列_行_左右半边() {
+        assert_eq!(at(100., 50.), (0, 0, false), "左上角第一格的左半边");
+        assert_eq!(at(103.9, 50.), (0, 0, false), "格子宽 8，前 4 像素是左半边");
+        assert_eq!(at(104., 50.), (0, 0, true), "刚过一半是右半边");
+        assert_eq!(at(108., 67.), (1, 1, false), "下一列、下一行");
+        assert_eq!(at(100. + 8. * 79. + 7., 50. + 17. * 23. + 16.), (79, 23, true), "最后一格的右下角");
+    }
+
+    #[test]
+    fn 拖出终端区域_夹到边缘格() {
+        assert_eq!(at(20., 50.), (0, 0, false), "拖到最左：第一列左半边，能选到行首");
+        assert_eq!(at(900., 50.), (79, 0, true), "拖到最右：最后一列右半边，能选到行尾");
+        assert_eq!(at(110., 10.), (1, 0, false), "拖到最上：第一行");
+        assert_eq!(at(110., 900.), (1, 23, false), "拖到最下：最后一行");
+    }
+
+    #[test]
+    fn 行列数为零或格子尺寸为零不崩() {
+        // 行列数 / 格子尺寸都按至少 1 处理：不崩，位置在右边界之外 → 最后一格（唯一一格）的右半边
+        assert_eq!(cell_at(5., 5., 0., 0., 0., 0., 0, 0), (0, 0, true));
+    }
+
+    #[test]
+    fn 点击次数对应选区类型() {
+        assert_eq!(sel_kind(0), SelKind::Chars);
+        assert_eq!(sel_kind(1), SelKind::Chars);
+        assert_eq!(sel_kind(2), SelKind::Word);
+        assert_eq!(sel_kind(3), SelKind::Line);
+        assert_eq!(sel_kind(7), SelKind::Line, "连点更多次仍是整行");
     }
 }
