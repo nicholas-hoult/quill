@@ -836,6 +836,11 @@ impl AgentPanel {
                         btn(("apply", (msg_id * 100 + ix as u64) as usize), "应用", true, cx).h(px(24.)).px(px(10.)).text_size(px(12.)).when(!closed, |d| d.opacity(0.4))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !closed { return; }
+                                // 没落点（块没路径、也没打开文件）：只提示，不标「已应用」，用户打开文件后还能再点
+                                if !crate::blocks::has_apply_target(apply_block.path.as_deref(), this.active_file.as_deref()) {
+                                    cx.emit(AgentEvent::Toast { text: "没有可应用的目标文件：先打开一个文件，或让模型给出 path".into(), error: true });
+                                    return;
+                                }
                                 for m in this.threads.iter_mut().flat_map(|t| t.messages.iter_mut()) { if m.id == msg_id { m.applied.insert(ix); } }
                                 this.emit_apply(msg_id, apply_block.path.clone(), apply_block.code.clone(), cx);
                                 cx.notify();

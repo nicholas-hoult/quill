@@ -44,6 +44,12 @@ pub fn parse_info(info: &str) -> (String, Option<String>) {
     if looks_path { (String::new(), Some(first.to_string())) } else { (first.to_string(), None) }
 }
 
+/// 点「应用」时有没有落点：代码块自己带路径，或者当前打开了某个文件。
+/// 都没有就不能标「已应用」（以前先标了再报「没有可应用的目标文件」，之后打开文件也没法重试）。
+pub fn has_apply_target(block_path: Option<&str>, active_file: Option<&str>) -> bool {
+    block_path.is_some() || active_file.is_some()
+}
+
 pub fn parse_segments(md: &str) -> Vec<Segment> {
     let mut out = vec![];
     let mut text: Vec<&str> = vec![];
@@ -119,5 +125,12 @@ mod tests {
         match s.last().unwrap() { Segment::Code { closed, .. } => assert!(!closed), _ => panic!() }
         assert_eq!(first_code("```js\nab").as_deref(), Some("ab"));
         assert_eq!(first_code("纯文字"), None);
+    }
+    #[test]
+    fn 应用的落点_块带路径或当前有打开的文件() {
+        assert!(has_apply_target(Some("src/a.rs"), None), "块自带路径：即使没打开文件也能应用（会新建 / 打开）");
+        assert!(has_apply_target(None, Some("src/b.rs")), "没路径但当前打开了文件：应用到当前文件");
+        assert!(has_apply_target(Some("a.rs"), Some("b.rs")));
+        assert!(!has_apply_target(None, None), "两者都没有：没落点，不能标已应用");
     }
 }
