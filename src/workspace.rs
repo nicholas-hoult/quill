@@ -147,6 +147,11 @@ pub struct Workspace {
     overlay: Overlay,
     menu: Option<ContextMenu>,
     tab_menu: Option<TabMenu>,
+    /// 「所有标签」下拉：Some(点击位置) 表示展开
+    tab_list: Option<Point<Pixels>>,
+    tab_list_scroll: ScrollHandle,
+    /// 还要连续重试几帧「滚到激活标签」：scroll_to_item 要等子项排版出来才生效，而生效发生在绘制阶段、不会自己触发下一帧
+    scroll_frames: u8,
     /// 上次写进会话文件的内容（#18）：和当前状态一样就不重复写盘
     last_session: String,
     agent: Entity<AgentPanel>,
@@ -289,7 +294,7 @@ impl Workspace {
         let mut this = Self {
             focus: cx.focus_handle(), root: None, files: vec![], tabs: vec![], active: None, expanded: HashSet::new(), rows: vec![], tree_scroll: UniformListScrollHandle::new(),
             selected: None, side_view: SideView::Files, sidebar: settings.sidebar, agent_open: settings.agent_open, side_w: settings.side_w.clamp(180.0, 520.0), agent_w: settings.agent_w.clamp(320.0, 900.0), side_t: if settings.sidebar { 1.0 } else { 0.0 }, agent_t: if settings.agent_open { 1.0 } else { 0.0 }, resizing: None,
-            overlay: Overlay::None, menu: None, tab_menu: None, last_session: String::new(), agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
+            overlay: Overlay::None, menu: None, tab_menu: None, tab_list: None, tab_list_scroll: ScrollHandle::new(), scroll_frames: 0, last_session: String::new(), agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
             inline: None, changes: vec![], branch: None, lsp_tx, lsp: HashMap::new(), lsp_ready: HashSet::new(), diags: HashMap::new(), doc_versions: HashMap::new(), change_seq: HashMap::new(), last_len: HashMap::new(), hover: None, completion: None, comp_seq: 0, symbols: vec![], symbols_key: (String::new(), u64::MAX), outline_scroll: UniformListScrollHandle::new(), settings, toasts: vec![], toast_seq: 0, recents: load_recents(), _subs: subs,
         };
         this.apply_theme(window, cx);
@@ -820,6 +825,9 @@ impl Workspace {
             else if self.focus_right { self.right_tab = i; } else { self.left_tab = i; }
         }
         self.active = Some(i);
+        // 滚到可见：固定标签在滚动区外，下标要减去固定数（对标 Zed update_active_tab）
+        if let Some(ix) = tabmenu::scroll_index(i, self.pinned_count()) { self.tabs_scroll.scroll_to_item(ix); }
+        self.scroll_frames = 3;
     }
 
     fn toggle_split(&mut self, cx: &mut Context<Self>) {
@@ -886,7 +894,6 @@ impl Workspace {
             }
         }
         self.selected = Some(abs.to_string());
-        if let Some(i) = self.active { self.tabs_scroll.scroll_to_item(i); }
         let ed = self.active_editor().unwrap();
         if let Some(l) = line { ed.update(cx, |e, cx| e.scroll_to_line(l.saturating_sub(1), cx)); }
         window.focus(&ed.read(cx).focus);
@@ -1908,20 +1915,23 @@ impl Workspace {
 
     fn tabs_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
-        div().id("tabs-bar").h(px(38.)).flex_none().flex().items_end().px(px(6.)).gap(px(2.)).bg(t.panel).border_b_1().border_color(t.border).overflow_x_scroll().track_scroll(&self.tabs_scroll)
-            .on_drop::<DragTab>(cx.listener(|this, d: &DragTab, window, cx| { let last = this.tabs.len().saturating_sub(1); this.move_tab(d.ix, last, window, cx) }))
-            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+        let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+        let paths: Vec<&str> = self.tabs.iter().map(|t| t.path.as_str()).collect();
+        let hints = tabmenu::tab_hints(&root, &paths);
+        let (mut pinned_els, mut scroll_els): (Vec<AnyElement>, Vec<AnyElement>) = (vec![], vec![]);
+        for (i, tab) in self.tabs.iter().enumerate() {
             let on = self.active == Some(i);
             let dirty = tab.editor.read(cx).is_dirty();
             let reviewing = tab.editor.read(cx).in_review();
             let pinned = tab.pinned;
             let name = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
+            let hint = hints[i].clone();
             let p = tab.path.clone();
-            div().id(("tab", i)).h(px(32.)).max_w(px(220.)).pl(px(12.)).pr(px(6.)).flex().items_center().gap(px(8.)).rounded_tl(px(9.)).rounded_tr(px(9.)).cursor_pointer().relative()
+            let el = div().id(("tab", i)).h(px(32.)).max_w(px(260.)).flex_none().pl(px(12.)).pr(px(6.)).flex().items_center().gap(px(8.)).rounded_tl(px(9.)).rounded_tr(px(9.)).cursor_pointer().relative()
                 .text_color(if on { t.text } else { t.dim }).when(on, |d| d.bg(t.bg)).hover(|s| s.bg(if on { t.bg } else { t.hover }).text_color(t.text))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_file(&p, None, window, cx)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| { if !this.tabs.get(i).is_some_and(|t| t.pinned) { this.close_tab(i, window, cx); } }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| { this.menu = None; this.tab_menu = Some(TabMenu { pos: ev.position, ix: i }); cx.notify(); }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| { this.menu = None; this.tab_list = None; this.tab_menu = Some(TabMenu { pos: ev.position, ix: i }); cx.notify(); }))
                 .on_drag(DragTab { ix: i, name: name.clone() }, |d, off, _, cx| cx.new(|_| Ghost { name: d.name.clone(), is_dir: false, offset: off }))
                 .drag_over::<DragTab>(move |s, d, _, cx| {
                     // 悬停的标签：底色 + 朝向被拖标签的那一侧画边线，表示松手后被拖的标签会落在这里（Zed 同）
@@ -1933,11 +1943,79 @@ impl Workspace {
                 .on_drop::<DragEntry>(cx.listener(|this, d: &DragEntry, window, cx| this.open_dragged_entry(d, window, cx)))
                 .when(on, |d| d.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.)).rounded(px(2.)).bg(t.accent)))
                 .child(file_icon(&name, cx))
-                .child(div().truncate().child(name))
-                .child(div().id(("tx", i)).size(px(18.)).rounded(px(5.)).flex().items_center().justify_center().text_color(t.faint).hover(|s| s.bg(t.press).text_color(t.text))
+                // 同名标签后面跟一小段所在目录，才分得清
+                .child(div().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(name)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h))))
+                .child(div().id(("tx", i)).size(px(18.)).flex_none().rounded(px(5.)).flex().items_center().justify_center().text_color(t.faint).hover(|s| s.bg(t.press).text_color(t.text))
                     .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); if pinned { this.toggle_pin(i, cx); } else { this.close_tab(i, window, cx); } }))
                     .child(if pinned { icon("pin", 12., t.accent).into_any_element() } else if dirty || reviewing { div().size(px(7.)).rounded_full().bg(t.accent).into_any_element() } else { icon("x", 12., t.faint).into_any_element() }))
-        }))
+                .into_any_element();
+            if pinned { pinned_els.push(el) } else { scroll_els.push(el) }
+        }
+        // 滚动区被推开时，在固定标签右侧画一条分隔线（Zed 同：可滚动且已滚动才画）
+        let scrolled = self.tabs_scroll.max_offset().width > px(2.) && self.tabs_scroll.offset().x < px(0.);
+        let has_pinned = !pinned_els.is_empty();
+        div().id("tabs-bar").h(px(38.)).flex_none().flex().items_end().pl(px(6.)).pr(px(4.)).gap(px(2.)).bg(t.panel).border_b_1().border_color(t.border)
+            .on_drop::<DragTab>(cx.listener(|this, d: &DragTab, window, cx| { let last = this.tabs.len().saturating_sub(1); this.move_tab(d.ix, last, window, cx) }))
+            // 固定标签固定在左侧，不随滚动区移动
+            .children(pinned_els)
+            .when(has_pinned && scrolled, |d| d.child(div().flex_none().w(px(1.)).h(px(20.)).mb(px(6.)).bg(t.border_strong)))
+            .child(div().id("tabs-scroll").flex_1().min_w_0().h_full().flex().items_end().gap(px(2.)).overflow_x_scroll().track_scroll(&self.tabs_scroll).children(scroll_els))
+            // 「所有标签」下拉：标签多了、溢出了，从这里直接挑
+            .when(self.tabs.len() >= 2, |d| d.child(
+                div().id("tabs-all").flex_none().size(px(26.)).mb(px(3.)).rounded(px(7.)).flex().items_center().justify_center().cursor_pointer().text_color(t.dim).hover(|s| s.bg(t.hover).text_color(t.text))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.menu = None; this.tab_menu = None;
+                        this.tab_list = if this.tab_list.is_some() { None } else { Some(ev.position) };
+                        this.scroll_frames = 3; // 下拉展开后把当前标签那一行滚进可见范围
+                        cx.notify();
+                    }))
+                    .child(icon("chevron_down", 14., t.dim))))
+    }
+
+    /// 「所有标签」下拉面板：按标签栏顺序列出全部标签，点哪个切到哪个
+    fn tab_list_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pos = self.tab_list?;
+        let t = cx.theme().clone();
+        let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+        let paths: Vec<&str> = self.tabs.iter().map(|t| t.path.as_str()).collect();
+        let hints = tabmenu::tab_hints(&root, &paths);
+        let vp = window.viewport_size();
+        let w = 300.;
+        let x = (pos.x - px(w) + px(16.)).max(px(8.)).min(vp.width - px(w + 8.));
+        let y = pos.y + px(16.);
+        let max_h = (vp.height - y - px(24.)).min(px(440.));
+        let rows: Vec<AnyElement> = self.tabs.iter().enumerate().map(|(i, tab)| {
+            let name = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
+            let hint = hints[i].clone();
+            let on = self.active == Some(i);
+            let (pinned, dirty) = { let e = tab.editor.read(cx); (tab.pinned, e.is_dirty() || e.in_review()) };
+            let p = tab.path.clone();
+            div().id(("tl", i)).h(px(30.)).flex_none().px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(7.)).cursor_pointer().text_color(t.text)
+                .when(on, |d| d.bg(t.accent_soft)).hover(|s| s.bg(t.hover))
+                .child(file_icon(&name, cx))
+                .child(div().flex_1().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(name)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h))))
+                .when(pinned, |d| d.child(icon("pin", 12., t.accent)))
+                .when(!pinned && dirty, |d| d.child(div().size(px(7.)).rounded_full().bg(t.accent)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.tab_list = None;
+                    this.open_file(&p, None, window, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        }).collect();
+        Some(
+            div().absolute().inset_0().id("tablist-scrim").occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.tab_list = None; cx.notify(); }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| { this.tab_list = None; cx.notify(); }))
+                .child(
+                    div().id("tablist").absolute().left(x).top(y).w(px(w)).max_h(max_h).p(px(5.)).flex().flex_col().overflow_y_scroll().track_scroll(&self.tab_list_scroll).rounded(px(11.)).bg(t.elev).border_1().border_color(t.border_strong)
+                        .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.45), offset: point(px(0.), px(10.)), blur_radius: px(28.), spread_radius: px(0.) }])
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     fn find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2087,6 +2165,12 @@ impl Render for Workspace {
         let warm = if self.warm_frames > 0 { self.warm_frames -= 1; window.request_animation_frame(); Some(Self::warm_element(&t)) } else { None };
 
         self.persist_session();
+        if self.scroll_frames > 0 {
+            self.scroll_frames -= 1;
+            window.request_animation_frame();
+            if let Some(ix) = self.active.and_then(|a| tabmenu::scroll_index(a, self.pinned_count())) { self.tabs_scroll.scroll_to_item(ix); }
+            if self.tab_list.is_some() { if let Some(a) = self.active { self.tab_list_scroll.scroll_to_item(a); } }
+        }
         let editor = self.active_editor();
         let review = editor.as_ref().and_then(|e| self.review_bar(e, cx));
         let center = if self.root.is_none() {
@@ -2204,6 +2288,7 @@ impl Render for Workspace {
             .child(self.status_bar(cx))
             .children(self.context_menu(cx))
             .children(self.tab_menu_view(window, cx))
+            .children(self.tab_list_view(window, cx))
             .children(overlay)
             .child(div().absolute().bottom(px(40.)).left_0().right_0().flex().flex_col().items_center().gap(px(8.)).children(self.toasts.iter().map(|ts| {
                 div().px(px(16.)).py(px(9.)).rounded(px(11.)).bg(t.elev).border_1().border_color(if ts.error { t.del } else { t.border_strong }).text_color(if ts.error { t.del } else { t.text })

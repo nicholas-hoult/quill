@@ -68,6 +68,27 @@ pub fn dirs_to_expand(root: &str, abs: &str) -> Vec<String> {
     out
 }
 
+/// 标签在「可滚动区」里的下标：固定标签固定在标签栏左侧、不在滚动区里，没有下标。
+/// 对标 Zed `Pane::update_active_tab`：`scroll_to_item(index - pinned_tab_count)`，固定标签不触发滚动。
+pub fn scroll_index(i: usize, pinned_count: usize) -> Option<usize> {
+    if i < pinned_count { None } else { Some(i - pinned_count) }
+}
+
+/// 同名标签的区分提示：文件名和别的标签重复时，给出所在目录（相对项目根；就在根目录给「项目根」；
+/// 在项目外给上级目录的名字）；名字唯一返回 `None`。标签栏和「所有标签」列表共用。
+pub fn tab_hints(root: &str, paths: &[&str]) -> Vec<Option<String>> {
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    paths.iter().map(|p| {
+        let n = name(p);
+        if paths.iter().filter(|q| name(q) == n).count() < 2 { return None; }
+        let dir = p.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let root_trim = root.trim_end_matches('/');
+        Some(if dir == root_trim { "项目根".to_string() }
+             else if let Some(rel) = relative_to(root, dir) { rel }
+             else { dir.rsplit('/').next().unwrap_or(dir).to_string() })
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +178,27 @@ mod tests {
         assert!(dirs_to_expand("/p", "/p/a.rs").is_empty(), "文件在根目录：没有要展开的");
         assert!(dirs_to_expand("/p", "/q/src/a.rs").is_empty(), "项目外：不展开");
         assert_eq!(dirs_to_expand("/p/", "/p/src/a.rs"), vec!["/p/src".to_string()]);
+    }
+    #[test]
+    fn 固定标签不在滚动区_未固定的下标要减去固定数() {
+        assert_eq!(scroll_index(0, 2), None);
+        assert_eq!(scroll_index(1, 2), None);
+        assert_eq!(scroll_index(2, 2), Some(0));
+        assert_eq!(scroll_index(5, 2), Some(3));
+        assert_eq!(scroll_index(3, 0), Some(3));
+    }
+
+    #[test]
+    fn 同名标签给出所在目录_名字唯一不加() {
+        assert_eq!(tab_hints("/p", &["/p/src/a.rs", "/p/src/b.rs"]), vec![None, None]);
+        assert_eq!(tab_hints("/p", &["/p/src/mod.rs", "/p/docs/mod.rs", "/p/x.rs"]), vec![Some("src".to_string()), Some("docs".to_string()), None]);
+    }
+
+    #[test]
+    fn 同名标签_根目录_嵌套目录_项目外() {
+        assert_eq!(tab_hints("/p", &["/p/mod.rs", "/p/src/mod.rs"]), vec![Some("项目根".to_string()), Some("src".to_string())]);
+        assert_eq!(tab_hints("/p/", &["/p/a/x/mod.rs", "/p/b/x/mod.rs"]), vec![Some("a/x".to_string()), Some("b/x".to_string())]);
+        assert_eq!(tab_hints("/p", &["/other/lib/mod.rs", "/p/mod.rs"]), vec![Some("lib".to_string()), Some("项目根".to_string())]);
+        assert!(tab_hints("/p", &[]).is_empty());
     }
 }
