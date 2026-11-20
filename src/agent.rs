@@ -315,7 +315,7 @@ impl AgentPanel {
             return Some(
                 div().id(("restore", uid as usize)).flex().items_center().gap(px(5.)).h(px(22.)).px(px(7.)).rounded(px(6.)).cursor_pointer().text_size(px(11.5)).text_color(faint)
                     .hover(move |s| s.bg(hover).text_color(dim))
-                    .on_click(cx.listener(move |this, _, _, cx| this.begin_restore(uid, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| { this.begin_restore(uid, cx); if this.restoring.is_some() { this.focus_composer(window, cx); } }))
                     .child(icon("undo", 12., faint))
                     .child(format!("恢复到这条消息之前 · {n} 个文件"))
                     .into_any_element(),
