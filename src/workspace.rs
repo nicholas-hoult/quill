@@ -5,6 +5,7 @@ use crate::ai::Settings;
 use crate::editor::{Editor, EditorEvent, EditorMode};
 use crate::dnd::{self, DragEntry, DragTab, DropHint};
 use crate::tabmenu::{self, CloseKind, TabInfo};
+use crate::session;
 use crate::git::{self, Change};
 use crate::palette::{CommandItem, Palette, PaletteEvent, PaletteMode};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -146,6 +147,8 @@ pub struct Workspace {
     overlay: Overlay,
     menu: Option<ContextMenu>,
     tab_menu: Option<TabMenu>,
+    /// 上次写进会话文件的内容（#18）：和当前状态一样就不重复写盘
+    last_session: String,
     agent: Entity<AgentPanel>,
     terminal: Option<Entity<TerminalView>>,
     term_open: bool,
@@ -203,6 +206,11 @@ impl Focusable for Workspace {
 }
 
 fn recents_path() -> Option<PathBuf> { Some(PathBuf::from(std::env::var("HOME").ok()?).join("Library/Application Support/Quill/recent.json")) }
+
+/// 某个项目的会话文件（打开的标签、固定、分屏），按项目路径分文件（#18）
+fn session_path(root: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var("HOME").ok()?).join("Library/Application Support/Quill/sessions").join(format!("{}.json", session::key(root))))
+}
 
 fn load_recents() -> Vec<String> {
     recents_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -281,7 +289,7 @@ impl Workspace {
         let mut this = Self {
             focus: cx.focus_handle(), root: None, files: vec![], tabs: vec![], active: None, expanded: HashSet::new(), rows: vec![], tree_scroll: UniformListScrollHandle::new(),
             selected: None, side_view: SideView::Files, sidebar: settings.sidebar, agent_open: settings.agent_open, side_w: settings.side_w.clamp(180.0, 520.0), agent_w: settings.agent_w.clamp(320.0, 900.0), side_t: if settings.sidebar { 1.0 } else { 0.0 }, agent_t: if settings.agent_open { 1.0 } else { 0.0 }, resizing: None,
-            overlay: Overlay::None, menu: None, tab_menu: None, agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
+            overlay: Overlay::None, menu: None, tab_menu: None, last_session: String::new(), agent, terminal: None, term_open: false, term_h: settings.term_h.clamp(120.0, 620.0), term_t: 0.0, search_input, commit_input, search_hits: vec![], search_scroll: UniformListScrollHandle::new(), find_input, replace_input, find_replace: false, find_open: false, tabs_scroll: ScrollHandle::new(), split: false, left_tab: 0, right_tab: 0, focus_right: false, warned_external: HashSet::new(), move_history: Default::default(), drop_hint: None, hover_expand: None, hover_seq: 0, stamps: HashMap::new(), warm_frames: 3,
             inline: None, changes: vec![], branch: None, lsp_tx, lsp: HashMap::new(), lsp_ready: HashSet::new(), diags: HashMap::new(), doc_versions: HashMap::new(), change_seq: HashMap::new(), last_len: HashMap::new(), hover: None, completion: None, comp_seq: 0, symbols: vec![], symbols_key: (String::new(), u64::MAX), outline_scroll: UniformListScrollHandle::new(), settings, toasts: vec![], toast_seq: 0, recents: load_recents(), _subs: subs,
         };
         this.apply_theme(window, cx);
@@ -700,6 +708,10 @@ impl Workspace {
     pub fn open_root(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.clear();
         self.active = None;
+        self.split = false;
+        self.left_tab = 0;
+        self.right_tab = 0;
+        self.focus_right = false;
         self.terminal = None;
         self.term_open = false;
         self.lsp.clear();
@@ -721,6 +733,52 @@ impl Workspace {
         window.set_window_title(&format!("{} — Quill", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
         self.refresh(cx);
         window.focus(&self.focus);
+        self.restore_session(window, cx);
+    }
+
+    /// 当前打开的标签 / 固定 / 激活 / 分屏，用来写会话文件
+    fn current_session(&self) -> session::Saved {
+        let path_of = |i: usize| self.tabs.get(i).map(|t| t.path.clone());
+        session::Saved {
+            tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
+            pinned_count: self.pinned_count(),
+            active: self.active.and_then(path_of),
+            split: if self.split { path_of(self.left_tab).zip(path_of(self.right_tab)).map(|(left, right)| session::Split { left, right, focus_right: self.focus_right }) } else { None },
+        }
+    }
+
+    /// 标签 / 分屏有变化就写会话文件（每帧渲染时对比一下，没变化不写盘）。
+    /// 放在渲染里是因为改标签的入口太多（点击、拖动、右键菜单、命令、重命名关闭…），挨个加容易漏。
+    fn persist_session(&mut self) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        let text = session::encode(&self.current_session());
+        if text == self.last_session { return; }
+        if let Some(p) = session_path(&root) {
+            if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+            let _ = std::fs::write(p, &text);
+        }
+        self.last_session = text;
+    }
+
+    /// 打开项目后恢复上次的标签（对标 Zed `SerializedPane::deserialize_to`，见 `session.rs`）
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        let saved = session_path(&root).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| session::decode(&t));
+        let Some(saved) = saved else { return };
+        let plan = session::plan(&saved, |p| Path::new(p).is_file());
+        for t in &plan.tabs { self.open_file(t, None, window, cx); }
+        // 打开失败的标签不在 self.tabs 里：按路径对应，不按下标
+        let order = |p: &str| plan.tabs.iter().position(|t| t == p);
+        for tab in self.tabs.iter_mut() { tab.pinned = order(&tab.path).is_some_and(|i| i < plan.pinned_count); }
+        let idx = |this: &Self, i: usize| plan.tabs.get(i).and_then(|p| this.tabs.iter().position(|t| &t.path == p));
+        if let Some((l, r, focus_right)) = plan.split {
+            if let (Some(l), Some(r)) = (idx(self, l), idx(self, r)) { self.split = true; self.left_tab = l; self.right_tab = r; self.focus_right = focus_right; }
+        }
+        // 最后打开激活的标签：它拿到焦点，分屏时落在对应窗格
+        if let Some(path) = plan.active.and_then(|a| plan.tabs.get(a)).cloned() { self.open_file(&path, None, window, cx); }
+        // 清空 last_session：下一帧渲染会把清理后的状态（跳过了已删除的文件）写回会话文件
+        self.last_session.clear();
+        cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -2028,6 +2086,7 @@ impl Render for Workspace {
         if animating { window.request_animation_frame(); }
         let warm = if self.warm_frames > 0 { self.warm_frames -= 1; window.request_animation_frame(); Some(Self::warm_element(&t)) } else { None };
 
+        self.persist_session();
         let editor = self.active_editor();
         let review = editor.as_ref().and_then(|e| self.review_bar(e, cx));
         let center = if self.root.is_none() {

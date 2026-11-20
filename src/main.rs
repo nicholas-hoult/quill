@@ -16,6 +16,7 @@ mod context;
 mod diff;
 mod dnd;
 mod tabmenu;
+mod session;
 mod editor;
 mod editor_element;
 mod fuzzy;
