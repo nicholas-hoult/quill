@@ -92,10 +92,10 @@ pub enum PromptEvent { Close, Submit(PromptKind, String) }
 impl EventEmitter<PromptEvent> for PromptView {}
 
 impl PromptView {
-    fn new(title: &str, initial: &str, kind: PromptKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(title: &str, initial: &str, select: Option<std::ops::Range<usize>>, kind: PromptKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let confirm = kind.is_confirm();
         let input = cx.new(|cx| Editor::new(EditorMode::input(""), cx));
-        input.update(cx, |e, cx| { e.set_text(initial, cx); });
+        input.update(cx, |e, cx| { e.set_text(initial, cx); if let Some(r) = select { e.sel = r; cx.notify(); } });
         let focus = cx.focus_handle();
         if !confirm { window.focus(&input.read(cx).focus); } else { window.focus(&focus); }
         let sub = cx.subscribe(&input, |this, _, ev: &EditorEvent, cx| match ev {
@@ -1261,7 +1261,9 @@ impl Workspace {
     }
 
     fn prompt(&mut self, title: &str, initial: &str, kind: PromptKind, window: &mut Window, cx: &mut Context<Self>) {
-        let v = cx.new(|cx| PromptView::new(title, initial, kind, window, cx));
+        // 重命名：预选文件名主体（不含扩展名），打字直接替换
+        let select = match &kind { PromptKind::Rename(path) => Some(crate::tree::rename_selection(initial, Path::new(path).is_dir())), _ => None };
+        let v = cx.new(|cx| PromptView::new(title, initial, select, kind, window, cx));
         let sub = cx.subscribe_in(&v, window, |this, _, ev: &PromptEvent, window, cx| {
             this.overlay = Overlay::None;
             if let PromptEvent::Submit(kind, text) = ev { this.finish_prompt(kind.clone(), text.trim().to_string(), window, cx); }

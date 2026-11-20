@@ -120,6 +120,13 @@ pub fn search_text(root: &Path, query: &str, limit: usize) -> Vec<Hit> {
     hits
 }
 
+/// 重命名弹窗里预选的范围（字节）：只选文件名主体、不含扩展名，打字直接替换主体（Finder / VS Code / Zed 同）。
+/// 目录、没有扩展名的、以点开头且只有这一个点的（`.gitignore`）选中全名。多个点取最后一个（`a.tar.gz` 选到 `a.tar`）。
+pub fn rename_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
+    if is_dir { return 0..name.len(); }
+    match name.rfind('.') { Some(i) if i > 0 => 0..i, _ => 0..name.len() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +273,23 @@ mod tests {
         assert!(!files.iter().any(|f| f.starts_with(".git")));
         let hits = search_text(d.path(), "world", 10);
         assert_eq!(hits, vec![Hit { path: "A.md".into(), line: 2, text: "World".into() }]);
+    }
+    #[test]
+    fn 重命名预选_只选主体不含扩展名() {
+        use super::rename_selection as r;
+        assert_eq!(r("readme.md", false), 0..6);
+        assert_eq!(r("a.tar.gz", false), 0..5, "多个点取最后一个");
+        assert_eq!(r("中文.md", false), 0..6, "按字节计：中文两个字 6 字节");
+        assert_eq!(r("name.", false), 0..4, "末尾的点：选到点之前");
+    }
+
+    #[test]
+    fn 重命名预选_目录_无扩展名_点开头选全名() {
+        use super::rename_selection as r;
+        assert_eq!(r("v1.2", true), 0..4, "目录不分扩展名");
+        assert_eq!(r("Makefile", false), 0..8);
+        assert_eq!(r(".gitignore", false), 0..10, "点开头且只有这一个点：全名");
+        assert_eq!(r(".config.json", false), 0..7, "点开头但还有扩展名：选 .config");
+        assert_eq!(r("", false), 0..0);
     }
 }
