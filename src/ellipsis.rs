@@ -21,6 +21,23 @@ pub fn ellipsize(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Strin
     format!("{}{ELLIPSIS}", &text[..starts[lo]])
 }
 
+/// 路径类文字的省略：保留结尾、前面用「…」（`…/long/dir/file.rs`），目录的末几级比开头更有用。
+pub fn ellipsize_start(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if text.is_empty() || measure(text) <= max_w { return text.to_string(); }
+    // 第 k 个字符起的后缀 = text[starts[k]..]；k 从 1 起（整段放不下，去掉第 0 个字符起步）
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let n = starts.len();
+    let fits = |k: usize| measure(&format!("{ELLIPSIS}{}", &text[starts[k]..])) <= max_w;
+    if !fits(n - 1) { return if measure(ELLIPSIS) <= max_w { ELLIPSIS.to_string() } else { String::new() }; } // 连最后一个字符都放不下
+    // 宽度随 k 增大而减小：二分找最小的 k（保留最多字符）
+    let (mut lo, mut hi) = (1usize, n - 1);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    format!("{ELLIPSIS}{}", &text[starts[lo]..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::ellipsize;
@@ -70,5 +87,17 @@ mod tests {
     fn 单个字符的长名字() {
         assert_eq!(ellipsize("中", 10., m), "…", "一个中文 16 > 10，只能省略号");
         assert_eq!(ellipsize("中", 16., m), "中");
+    }
+    #[test]
+    fn 路径省略_保留结尾() {
+        use super::ellipsize_start;
+        assert_eq!(ellipsize_start("src/a.rs", 200., m), "src/a.rs");
+        let r = ellipsize_start("very/long/dir/path/file.rs", 100., m);
+        assert!(r.starts_with('…') && r.ends_with("file.rs"), "{r}");
+        assert!(m(&r) <= 100., "{r}");
+        assert_eq!(r, "…ath/file.rs", "100 宽 = … + 11 个字符 = 96；再多一个 104 超宽");
+        assert_eq!(ellipsize_start("abcdef", 8., m), "…", "只放得下省略号");
+        assert_eq!(ellipsize_start("abcdef", 7., m), "");
+        assert_eq!(ellipsize_start("目录/中文/文件名.md", 60., m), "…名.md", "…（8）+ 名（16）+ .md（24）= 48；再加「件」就 64 超宽，中文后缀按字符边界");
     }
 }

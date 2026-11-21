@@ -3,7 +3,8 @@ use crate::actions::*;
 use crate::editor::{Editor, EditorEvent, EditorMode};
 use crate::fuzzy::fuzzy_match;
 use crate::theme::{ActiveTheme, MONO_FONT};
-use crate::ui::{file_icon, kbd};
+use crate::ui::{file_icon, kbd, text_width};
+use crate::ellipsis::ellipsize_start;
 use gpui::{prelude::*, *};
 
 pub enum PaletteEvent {
@@ -163,7 +164,7 @@ impl Render for Palette {
                     } else if count == 0 {
                         div().p(px(24.)).text_color(t.faint).flex().justify_center().child("没有匹配项").into_any_element()
                     } else {
-                        uniform_list("palette-items", count, cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
+                        uniform_list("palette-items", count, cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                             let t = cx.theme().clone();
                             range.map(|ix| {
                                 let it = this.items[ix].clone();
@@ -189,7 +190,15 @@ impl Render for Palette {
                                     .on_click(cx.listener(move |this, _, _, cx| { this.selected = ix; this.confirm(cx); }))
                                     .when(it.is_file, |d| d.child(file_icon(&it.label, cx)))
                                     .child(div().flex_none().child(StyledText::new(it.label.clone()).with_highlights(label_byte_hits)))
-                                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).font_family(MONO_FONT).child(it.sub.clone()))
+                                        .child({
+                                        // 面板宽 640：减外边距 12、内边距 24；再减图标 14、标签、快捷键和各处间距 10，剩下的给目录路径；路径放不下时保留结尾（目录的末几级更有用）
+                                        let label_w = text_width(window, crate::theme::UI_FONT, &it.label, 13.0);
+                                        let kbd_w = if it.keys.is_empty() { 0.0 } else { text_width(window, crate::theme::UI_FONT, &it.keys, 11.0) + 12.0 };
+                                        let n = usize::from(it.is_file) + 2 + usize::from(!it.keys.is_empty());
+                                        let avail = 640.0 - 12.0 - 24.0 - if it.is_file { 14.0 } else { 0.0 } - label_w - kbd_w - 10.0 * (n as f32 - 1.0) - 4.0;
+                                        let sub = ellipsize_start(&it.sub, avail, |x| text_width(window, MONO_FONT, x, 12.0));
+                                        div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).font_family(MONO_FONT).child(sub)
+                                    })
                                     .when(!it.keys.is_empty(), |d| d.child(kbd(&it.keys, cx)))
                             }).collect::<Vec<_>>()
                         }))

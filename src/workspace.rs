@@ -1814,7 +1814,7 @@ impl Workspace {
                 let q = self.search_input.read(cx).text();
                 div().p(px(20.)).text_color(t.faint).flex().justify_center().child(if q.is_empty() { "输入关键字开始搜索" } else { "没有结果" }).into_any_element()
             } else {
-                uniform_list("search-hits", n, cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
+                uniform_list("search-hits", n, cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                     let t = cx.theme().clone();
                     range.map(|ix| {
                         let h = this.search_hits[ix].clone();
@@ -1822,7 +1822,11 @@ impl Workspace {
                         div().id(("hit", ix)).h(px(40.)).mx(px(6.)).px(px(10.)).flex().flex_col().justify_center().rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover))
                             .on_click(cx.listener(move |this, _, window, cx| { if let Some(r) = this.root.clone() { this.open_file(&r.join(&path).to_string_lossy(), Some(line), window, cx); } }))
                             .child(div().flex().gap(px(6.)).text_size(px(12.)).child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(h.path.rsplit('/').next().unwrap_or(&h.path).to_string())).child(div().text_color(t.faint).truncate().child(format!(":{}  {}", h.line, h.path))))
-                            .child(div().font_family(MONO_FONT).text_size(px(11.5)).text_color(t.dim).truncate().child(h.text.trim().to_string()))
+                            .child({
+                                // 命中行文字：侧栏宽减外边距 12、内边距 20；放不下加省略号
+                                let shown = ellipsize(h.text.trim(), this.side_w - 12.0 - 20.0 - 2.0, |x| crate::ui::text_width(window, MONO_FONT, x, 11.5));
+                                div().font_family(MONO_FONT).text_size(px(11.5)).text_color(t.dim).truncate().child(shown)
+                            })
                     }).collect::<Vec<_>>()
                 })).track_scroll(self.search_scroll.clone()).flex_1().into_any_element()
             })

@@ -117,3 +117,10 @@ pub fn code_snippet(code: &str, lang: &str, cx: &App) -> Div {
     div().px(px(10.)).py(px(7.)).rounded(px(8.)).bg(t.bg).border_1().border_color(t.border).font_family(crate::theme::MONO_FONT).text_size(px(12.)).line_height(px(18.)).text_color(t.text)
         .child(StyledText::new(code.to_string()).with_highlights(hl))
 }
+
+/// 一段文字按指定字体 / 字号的渲染宽度（像素），自己做省略号（`ellipsis.rs`）时量宽度用
+pub fn text_width(window: &Window, font_name: &'static str, s: &str, size: f32) -> f32 {
+    if s.is_empty() { return 0.0; }
+    let run = TextRun { len: s.len(), font: font(font_name), color: hsla(0., 0., 0., 1.), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().shape_line(s.to_string().into(), px(size), &[run], None).width)
+}
