@@ -2033,7 +2033,12 @@ impl Workspace {
             div().id(("tl", i)).h(px(30.)).flex_none().px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(7.)).cursor_pointer().text_color(t.text)
                 .when(on, |d| d.bg(t.accent_soft)).hover(|s| s.bg(t.hover))
                 .child(file_icon(&name, cx))
-                .child(div().flex_1().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(name)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h))))
+                .child({
+                    // 下拉宽 300：减外边距 10、行内边距 20、图标 14、三处间距 24、右侧标记 12；有同名提示再减去提示宽度
+                    let hint_w = hint.as_ref().map(|h| ui_text_width(window, h, 11.0) + 6.0).unwrap_or(0.0);
+                    let shown = ellipsize(&name, 300.0 - 10.0 - 20.0 - 14.0 - 24.0 - 12.0 - hint_w - 2.0, |t| ui_text_width(window, t, 13.0));
+                    div().flex_1().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(shown)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h)))
+                })
                 .when(pinned, |d| d.child(icon("pin", 12., t.accent)))
                 .when(!pinned && dirty, |d| d.child(div().size(px(7.)).rounded_full().bg(t.accent)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
