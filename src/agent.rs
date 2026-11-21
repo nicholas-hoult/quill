@@ -387,11 +387,14 @@ impl AgentPanel {
     }
 
     fn attachments(&self, text: &str) -> Vec<String> {
-        let mut v: Vec<String> = vec![];
-        if let Some(a) = &self.active_file { if !self.dropped.contains(a) { v.push(a.clone()); } }
-        for e in &self.extra { if !v.contains(e) { v.push(e.clone()); } }
-        for m in find_mentions(text, &self.files) { if !v.contains(&m) { v.push(m); } }
-        v
+        crate::blocks::compose_attachments(self.active_file.as_deref(), &self.dropped, &self.extra, find_mentions(text, &self.files))
+    }
+
+    /// 点输入框上方 chip 的 ×：手动加的引用直接移除；当前文件记进 `dropped`，这条消息不再附带它
+    fn remove_attachment(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(i) = self.extra.iter().position(|e| e == path) { self.extra.remove(i); }
+        else if self.active_file.as_deref() == Some(path) && !self.dropped.iter().any(|d| d == path) { self.dropped.push(path.to_string()); }
+        cx.notify();
     }
 
     /// 其他对话的标题（`@对话[…]` 的候选）；空对话不算
@@ -506,6 +509,7 @@ impl AgentPanel {
         self.composer.update(cx, |c, cx| { c.clear(cx); c.intercept = false; });
         self.mention = None;
         self.extra.clear();
+        self.dropped.clear(); // 去掉当前文件只管这一条消息，下一条恢复默认附带
         // 有网页引用：先把用户消息显示出来，后台抓取完成后再把资料附上并发出（抓取失败不阻止发送）
         let content = if urls.is_empty() { build_user_message_with(&text, &blocks) } else { text.clone() };
         let user = Message { id: self.next_id, calls: vec![], role: Role::User, content, refs, status: Status::Done, applied: HashSet::new(), snapshots: vec![] };
@@ -1226,7 +1230,14 @@ impl Render for AgentPanel {
                                 .child(div().id(("img-x", i)).ml(px(2.)).px(px(3.)).rounded(px(4.)).cursor_pointer().hover(move |s| s.bg(hover)).child("✕")
                                     .on_click(cx.listener(move |this, _, _, cx| { if i < this.images.len() { this.images.remove(i); cx.notify(); } })))
                         }))
-                        .children(atts.iter().map(|a| chip(a, cx)))))
+                        .children(atts.iter().enumerate().map(|(i, a)| {
+                            let removable = crate::blocks::chip_removable(a, self.active_file.as_deref(), &self.extra);
+                            let (path, hover) = (a.clone(), t.press);
+                            chip(a, cx).when(removable, |d| d.child(
+                                div().id(("att-x", i)).ml(px(1.)).size(px(14.)).rounded(px(4.)).flex().items_center().justify_center().cursor_pointer().text_color(t.faint).hover(move |s| s.bg(hover).text_color(t.text))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(&path, cx)))
+                                    .child(icon("x", 10., t.faint))))
+                        }))))
                     .child(div().px(px(12.)).py(px(8.)).child(self.composer.clone()))
                     .child(
                         div().flex().items_center().gap(px(6.)).px(px(8.)).pb(px(8.)).pl(px(12.)).text_size(px(12.)).text_color(t.faint)

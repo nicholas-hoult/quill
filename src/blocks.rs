@@ -50,6 +50,21 @@ pub fn has_apply_target(block_path: Option<&str>, active_file: Option<&str>) -> 
     block_path.is_some() || active_file.is_some()
 }
 
+/// 发消息时附带哪些引用（输入框上方的 chip）：当前文件（用户点 × 去掉过的不带）、手动加的引用、文本里 @ 到的文件，去重、保持这个顺序。
+/// `dropped` 只影响「当前文件」：手动加的 / @ 的是用户明确要的，不受它影响。
+pub fn compose_attachments(active: Option<&str>, dropped: &[String], extra: &[String], mentions: Vec<String>) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    if let Some(a) = active { if !dropped.iter().any(|d| d == a) { v.push(a.to_string()); } }
+    for e in extra { if !v.contains(e) { v.push(e.clone()); } }
+    for m in mentions { if !v.contains(&m) { v.push(m); } }
+    v
+}
+
+/// 这个 chip 能不能用 × 去掉：当前文件和手动加的引用可以；只靠文本里 `@文件` 带进来的要改文本，不提供 ×。
+pub fn chip_removable(path: &str, active: Option<&str>, extra: &[String]) -> bool {
+    active == Some(path) || extra.iter().any(|e| e == path)
+}
+
 pub fn parse_segments(md: &str) -> Vec<Segment> {
     let mut out = vec![];
     let mut text: Vec<&str> = vec![];
@@ -132,5 +147,30 @@ mod tests {
         assert!(has_apply_target(None, Some("src/b.rs")), "没路径但当前打开了文件：应用到当前文件");
         assert!(has_apply_target(Some("a.rs"), Some("b.rs")));
         assert!(!has_apply_target(None, None), "两者都没有：没落点，不能标已应用");
+    }
+    #[test]
+    fn 附带引用_当前文件被去掉就不带_其余不受影响() {
+        let d = vec!["a.rs".to_string()];
+        assert_eq!(compose_attachments(Some("a.rs"), &[], &[], vec![]), vec!["a.rs"]);
+        assert_eq!(compose_attachments(Some("a.rs"), &d, &[], vec![]), Vec::<String>::new(), "去掉了当前文件：不带");
+        assert_eq!(compose_attachments(Some("b.rs"), &d, &[], vec![]), vec!["b.rs"], "切到别的文件：照常带");
+        // 手动加的 / @ 的，即使和被去掉的当前文件同名也要带（用户明确要的）
+        assert_eq!(compose_attachments(Some("a.rs"), &d, &["a.rs".into()], vec![]), vec!["a.rs"]);
+        assert_eq!(compose_attachments(Some("a.rs"), &d, &[], vec!["a.rs".into(), "c.rs".into()]), vec!["a.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn 附带引用_去重并保持顺序() {
+        let v = compose_attachments(Some("a.rs"), &[], &["b.rs".into(), "a.rs".into()], vec!["b.rs".into(), "c.rs".into()]);
+        assert_eq!(v, vec!["a.rs", "b.rs", "c.rs"]);
+        assert!(compose_attachments(None, &[], &[], vec![]).is_empty());
+    }
+
+    #[test]
+    fn 哪些_chip_能去掉() {
+        assert!(chip_removable("a.rs", Some("a.rs"), &[]), "当前文件");
+        assert!(chip_removable("b.rs", Some("a.rs"), &["b.rs".to_string()]), "手动加的引用");
+        assert!(!chip_removable("c.rs", Some("a.rs"), &["b.rs".to_string()]), "只靠 @ 文本带进来的不提供 ×");
+        assert!(!chip_removable("a.rs", None, &[]));
     }
 }
