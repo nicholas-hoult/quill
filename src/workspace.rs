@@ -1988,7 +1988,7 @@ impl Workspace {
                     let shown = ellipsize(&name, name_w, |t| ui_text_width(window, t, 13.0));
                     div().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(shown)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h)))
                 })
-                .child(div().id(("tx", i)).size(px(18.)).flex_none().rounded(px(5.)).flex().items_center().justify_center().text_color(t.faint).hover(|s| s.bg(t.press).text_color(t.text))
+                .child(div().id(("tx", i)).size(px(16.)).flex_none().rounded(px(4.)).flex().items_center().justify_center().text_color(t.faint).hover(|s| s.bg(t.hover).text_color(t.text))
                     .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); if pinned { this.toggle_pin(i, cx); } else { this.close_tab(i, window, cx); } }))
                     .child(if pinned { icon("pin", 12., t.accent).into_any_element() } else if dirty || reviewing { div().size(px(7.)).rounded_full().bg(t.accent).into_any_element() } else { icon("x", 12., t.faint).into_any_element() }))
                 .into_any_element();
