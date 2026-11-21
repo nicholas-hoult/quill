@@ -6,6 +6,7 @@ use crate::editor::{Editor, EditorEvent, EditorMode};
 use crate::dnd::{self, DragEntry, DragTab, DropHint};
 use crate::tabmenu::{self, CloseKind, TabInfo};
 use crate::session;
+use crate::ellipsis::ellipsize;
 use crate::git::{self, Change};
 use crate::palette::{CommandItem, Palette, PaletteEvent, PaletteMode};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -210,6 +211,13 @@ pub struct Workspace {
 
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle { self.focus.clone() }
+}
+
+/// 一段 UI 字体文字（13px，工作区根字号）的渲染宽度，用来自己做省略号（`ellipsis.rs`）
+fn ui_text_width(window: &Window, s: &str, size: f32) -> f32 {
+    if s.is_empty() { return 0.0; }
+    let run = TextRun { len: s.len(), font: font(UI_FONT), color: hsla(0., 0., 0., 1.), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().shape_line(s.to_string().into(), px(size), &[run], None).width)
 }
 
 fn recents_path() -> Option<PathBuf> { Some(PathBuf::from(std::env::var("HOME").ok()?).join("Library/Application Support/Quill/recent.json")) }
@@ -1731,7 +1739,7 @@ impl Workspace {
         let inner = if n == 0 {
             div().p(px(24.)).text_color(t.faint).flex().justify_center().child("空文件夹").into_any_element()
         } else {
-            uniform_list("tree", n, cx.processor(|this, range: std::ops::Range<usize>, _w, cx| {
+            uniform_list("tree", n, cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                 let t = cx.theme().clone();
                 let root = this.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
                 // 拖动中要高亮的目录（根目录由外层整块高亮，行里不重复）
@@ -1768,7 +1776,11 @@ impl Workspace {
                         .on_drop::<ExternalPaths>(cx.listener({ let p = row.path.clone(); move |this, e: &ExternalPaths, window, cx| this.drop_external_on_tree(e.paths().to_vec(), &p, is_dir, window, cx) }))
                         .child(div().w(px(12.)).flex_none().when(row.is_dir, |d| d.child(icon("chevron", 10., t.faint).when(row.expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.25)))))))
                         .child(if row.is_dir { icon("folder", 14., t.dim).into_any_element() } else { file_icon(&row.name, cx).into_any_element() })
-                        .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+                        .child({
+                            // 名字可用宽度 = 侧栏宽 - 两侧外边距 12 - 左内边距（含层级缩进）- 右内边距 8 - 箭头 12 - 图标 14 - 间距 - 状态标记
+                            let avail = this.side_w - 12.0 - (6.0 + row.depth as f32 * 14.0) - 8.0 - 12.0 - 14.0 - 6.0 * if st.is_some() { 3.0 } else { 2.0 } - if st.is_some() { 12.0 } else { 0.0 } - 2.0;
+                            div().flex_1().min_w_0().truncate().child(ellipsize(&row.name, avail, |t| ui_text_width(window, t, 13.0)))
+                        })
                         .when_some(st, |d, s| d.child(div().text_size(px(10.)).font_family(MONO_FONT).font_weight(FontWeight::BOLD).text_color(match s { 'D' => t.del, 'M' => t.modified, _ => t.add }).child(if s == '?' { "U".to_string() } else { s.to_string() }))))
                 }).collect::<Vec<_>>()
             })).track_scroll(self.tree_scroll.clone()).flex_1().pb(px(10.)).into_any_element()
@@ -1934,7 +1946,7 @@ impl Workspace {
                 .when(self.changes.is_empty(), |d| d.child(div().p(px(20.)).text_color(t.faint).flex().justify_center().child("工作区干净"))))
     }
 
-    fn tabs_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tabs_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
         let paths: Vec<&str> = self.tabs.iter().map(|t| t.path.as_str()).collect();
@@ -1965,7 +1977,13 @@ impl Workspace {
                 .when(on, |d| d.child(div().absolute().top_0().left(px(10.)).right(px(10.)).h(px(2.)).rounded(px(2.)).bg(t.accent)))
                 .child(file_icon(&name, cx))
                 // 同名标签后面跟一小段所在目录，才分得清
-                .child(div().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(name)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h))))
+                .child({
+                    // 标签最宽 260：减去左右内边距 18、图标 14、关闭按钮 18、三处间距 24；有同名提示再减去提示的宽度和间距
+                    let hint_w = hint.as_ref().map(|h| ui_text_width(window, h, 11.0) + 6.0).unwrap_or(0.0);
+                    let name_w = 260.0 - 18.0 - 14.0 - 18.0 - 24.0 - hint_w - 2.0;
+                    let shown = ellipsize(&name, name_w, |t| ui_text_width(window, t, 13.0));
+                    div().min_w_0().flex().items_baseline().gap(px(6.)).child(div().truncate().child(shown)).when_some(hint, |d, h| d.child(div().flex_none().text_size(px(11.)).text_color(t.faint).child(h)))
+                })
                 .child(div().id(("tx", i)).size(px(18.)).flex_none().rounded(px(5.)).flex().items_center().justify_center().text_color(t.faint).hover(|s| s.bg(t.press).text_color(t.text))
                     .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); if pinned { this.toggle_pin(i, cx); } else { this.close_tab(i, window, cx); } }))
                     .child(if pinned { icon("pin", 12., t.accent).into_any_element() } else if dirty || reviewing { div().size(px(7.)).rounded_full().bg(t.accent).into_any_element() } else { icon("x", 12., t.faint).into_any_element() }))
@@ -2198,7 +2216,7 @@ impl Render for Workspace {
             self.welcome(cx).into_any_element()
         } else {
             div().flex_1().min_w_0().flex().flex_col().bg(t.bg)
-                .child(self.tabs_bar(cx))
+                .child(self.tabs_bar(window, cx))
                 .children(if self.split { None } else { self.breadcrumbs(None, cx) })
                 .child({ let zone = match &editor {
                     Some(e) if self.split && self.left_tab < self.tabs.len() && self.right_tab < self.tabs.len() => {

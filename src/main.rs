@@ -17,6 +17,7 @@ mod diff;
 mod dnd;
 mod tabmenu;
 mod session;
+mod ellipsis;
 mod editor;
 mod editor_element;
 mod fuzzy;
