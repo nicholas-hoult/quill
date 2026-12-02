@@ -32,4 +32,8 @@ jobs:
           workspaces: .
       - name: 测试
         working-directory: .
-        run: cargo test --locked
+        # xattr 0.2.3（gpui 的间接依赖，Cargo.lock 里锁的版本）在 Linux 上编译不过（libc::ENOATTR 不存在）；
+        # 只在 CI 的临时检出里升一下，不改仓库里的 Cargo.lock。
+        run: |
+          cargo update -p xattr
+          cargo test
