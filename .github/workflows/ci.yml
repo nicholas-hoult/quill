@@ -18,6 +18,10 @@ jobs:
     name: Rust（.）
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - name: 系统库
@@ -32,8 +36,8 @@ jobs:
           workspaces: .
       - name: 测试
         working-directory: .
-        # xattr 0.2.3（gpui 的间接依赖，Cargo.lock 里锁的版本）在 Linux 上编译不过（libc::ENOATTR 不存在）；
-        # 只在 CI 的临时检出里升一下，不改仓库里的 Cargo.lock。
+        # xattr 0.2.3（gpui 经 zed-async-tar 的间接依赖）用 libc::ENOATTR，libc 0.2.190 起 Linux 上删掉了它，锁的 0.2.191 在 Linux 上编译不过；
+        # 只在 CI 的临时检出里把 libc 退到 0.2.189，不改仓库里的 Cargo.lock。
         run: |
-          cargo update -p xattr
+          cargo update -p libc --precise 0.2.189
           cargo test
